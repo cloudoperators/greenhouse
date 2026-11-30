@@ -556,6 +556,21 @@ export interface components {
                             /** @description Name of the secret in the same namespace. */
                             name: string;
                         };
+                        /** @description ExtraConfig contains additional OIDC configuration for claim mapping and token validation behavior. */
+                        extraConfig?: {
+                            /**
+                             * @description InsecureSkipEmailVerified if set to true, treats email_verified as true when the claim is absent from the ID token.
+                             *     This does not override an explicit email_verified=false. Only enable for providers that omit the claim entirely (e.g. some Okta, EntraID or CloudFoundry configurations).
+                             * @default false
+                             */
+                            insecureSkipEmailVerified: boolean;
+                            /**
+                             * @description UserIDClaim is the claim to be used as both user ID and username.
+                             *     When set, it overrides both UserIDKey and UserNameKey in the dex OIDC connector config.
+                             * @default login_name
+                             */
+                            userIDClaim: string;
+                        };
                         /** @description Issuer is the URL of the identity service. */
                         issuer: string;
                         /**
@@ -1057,6 +1072,12 @@ export interface components {
                      *     Defaults to the Greenhouse managed namespace if not set.
                      */
                     releaseNamespace?: string;
+                    /**
+                     * @description Timeout is the timeout for individual Helm operations, including waiting for resources to become ready.
+                     *     Defaults to 5m when not set. The value must be a duration greater than 1m, using s, m, or h units.
+                     * @default 5m
+                     */
+                    timeout: string;
                 };
                 /** @description WaitFor defines other Plugins to wait for before creating the Plugin. */
                 waitFor?: {
@@ -1224,6 +1245,12 @@ export interface components {
                  *     Defaults to the Greenhouse managed namespace if not set.
                  */
                 releaseNamespace?: string;
+                /**
+                 * @description Timeout is the timeout for individual Helm operations, including waiting for resources to become ready.
+                 *     Defaults to 5m when not set. The value must be a duration greater than 1m, using s, m, or h units.
+                 * @default 5m
+                 */
+                timeout: string;
                 /** @description WaitFor defines other Plugins to wait for before installing this Plugin. */
                 waitFor?: {
                     /** @description PluginRef defines a reference to the Plugin. */

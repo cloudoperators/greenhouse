@@ -41,7 +41,7 @@ spec:
     name: alerts
 ```
 
-`.spec.releaseName` is the optional and immutable name of the Helm release that will be created when deploying the Plugin to the target cluster. If not provided it defaults to the name of the PluginDefinition's Helm chart.
+`.spec.releaseName` is the optional and immutable name of the Helm release that will be created when deploying the Plugin to the target cluster. If not provided it defaults to the name of the PluginDefinition's Helm chart. If the PluginDefinition does not exist yet when the Plugin is created, it defaults to the name of the Plugin.
 
 `.spec.releaseNamespace` is the optional and immutable Kubernetes namespace in the target cluster where the Helm release will be deployed. If not provided, it defaults to the name of the Organization.
 
@@ -102,6 +102,21 @@ The defaulting webhook adds a set of `global.greenhouse.*` OptionValues to every
 > :warning: `global.greenhouse.clusterNames` and `global.greenhouse.teamNames` held all Clusters and Teams of an Organization. They are no longer passed to the Helm chart, which takes effect on the next reconciliation of a Plugin, not only when it is edited. They are additionally removed from `.spec.optionValues` the next time the Plugin is created or updated. A PluginPreset `.spec.plugin.optionValues[].expression` still referencing either of them fails to evaluate and blocks the PluginPreset from rolling out its Plugins, so migrate those to `global.greenhouse.clusterName` and `global.greenhouse.metadata.*` first.
 
 ## Working with Plugins
+
+### Configuring the Helm release timeout
+
+Set `spec.timeout` on a Plugin to override the default five-minute timeout for its Flux HelmRelease:
+
+```yaml
+spec:
+  timeout: 15m
+```
+
+The optional value must be a duration such as `15m` or `1h30m`, using `s`, `m`, or `h` units, and must be greater than `1m`. Empty, malformed, overflowing values and durations of one minute or less are rejected. Omitting or removing the field uses the five-minute default.
+
+This configures the [Flux Helm action timeout](https://fluxcd.io/flux/components/helm/helmreleases/#timeout), including installation, upgrade, rollback, and uninstallation. It does not disable readiness checks or change the retry policy; multiple attempts can take longer than the configured timeout.
+
+For Plugins managed by a PluginPreset, configure `spec.plugin.timeout` on the [PluginPreset](./../pluginpreset/#configuring-the-helm-release-timeout).
 
 ### Suspending the Plugin's reconciliation
 

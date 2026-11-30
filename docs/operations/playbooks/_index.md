@@ -25,7 +25,7 @@ Alerts that page the Greenhouse platform team (`greenhouse-admin`). These cover 
 - [`GreenhouseWebhookLatencyHigh`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/operator/webhook-latency-high/)  
   Greenhouse Operator webhook - &lcub;&lcub; $labels.webhook }}'s latency is high.
 - [`GreenhouseWebhookErrorsHigh`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/operator/webhook-errors-high/)  
-  Errors while reconciling &lcub;&lcub; $labels.webhook }}
+  Errors while reconciling &lcub;&lcub; $labels.name }}
 - [`GreenhouseProxyRequestErrorsHigh`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/proxy/proxy-request-errors-high/)  
   HTTP 5xx errors high for proxy &lcub;&lcub;$labels.service}}
 - [`GreenhouseProxyRequestDurationHigh`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/proxy/proxy-request-duration-high/)  
@@ -50,7 +50,7 @@ Alerts that page a tenant organization's admin team (`<org>-admin`). These cover
 
 Alerts that page the team owning the affected resource via its `owned_by` label. These cover tenant-managed resources — Plugins, Clusters, Catalogs, TeamRoleBindings.
 
-- `GreenhouseCatalogNotReady`  
+- [`GreenhouseCatalogNotReady`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/catalog/catalog-not-ready/)  
   Catalog not ready for over 15 minutes
 - [`GreenhouseClusterNotReady`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/cluster/cluster-not-ready/)  
   Cluster not ready
@@ -60,7 +60,7 @@ Alerts that page the team owning the affected resource via its `owned_by` label.
   Kubernetes version out of maintenance
 - [`GreenhousePluginNotReady`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/plugin/plugin-not-ready/)  
   Plugin not ready for over 15 minutes
-- `GreenhousePluginPresetNotReconciled`  
+- [`GreenhousePluginPresetNotReconciled`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/plugin/pluginpreset-not-reconciled/)  
   PluginPreset cannot reconcile all Plugins for over 15 minutes
 - [`GreenhousePluginConstantlyFailing`](https://cloudoperators.github.io/greenhouse/docs/operations/playbooks/plugin/plugin-constantly-failing/)  
   Plugin reconciliation is constantly failing

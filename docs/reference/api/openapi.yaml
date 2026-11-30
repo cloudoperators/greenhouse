@@ -211,6 +211,101 @@ components:
             The idea is to use kubeconfig data locally with minimum effort (with local tools or plain kubectl):
             kubectl get cluster-kubeconfig $NAME -o yaml | yq -y .spec.kubeconfig
           properties:
+            configOverrides:
+              description: |-
+                ClusterKubeconfigOverrides allows per-cluster overrides of the generated kubeconfig by name-matching
+                against existing clusters, users, and contexts. Fields left empty are not overridden.
+              properties:
+                clusters:
+                  items:
+                    description: ClusterItemOverride overrides fields of a named cluster entry in the kubeconfig.
+                    properties:
+                      certificateAuthorityDataRef:
+                        description: SecretKeyReference specifies the secret and key containing the value.
+                        properties:
+                          key:
+                            description: Key in the secret to select the value from.
+                            type: string
+                          name:
+                            description: Name of the secret in the same namespace.
+                            type: string
+                        required:
+                          - key
+                          - name
+                        type: object
+                      name:
+                        type: string
+                      server:
+                        type: string
+                    required:
+                      - name
+                    type: object
+                  type: array
+                contexts:
+                  items:
+                    description: ContextItemOverride overrides fields of a named context entry in the kubeconfig.
+                    properties:
+                      cluster:
+                        type: string
+                      name:
+                        type: string
+                      namespace:
+                        type: string
+                      user:
+                        type: string
+                    required:
+                      - name
+                    type: object
+                  type: array
+                currentContext:
+                  type: string
+                users:
+                  items:
+                    description: AuthInfoOverride overrides fields of a named user entry in the kubeconfig.
+                    properties:
+                      name:
+                        type: string
+                      oidc:
+                        description: |-
+                          OIDCConfigOverride overrides OIDC auth-provider fields. Inline values take precedence over Ref fields
+                          when both are set; Ref fields are resolved from the referenced Secret at reconcile time.
+                        properties:
+                          clientID:
+                            type: string
+                          clientIDRef:
+                            description: SecretKeyReference specifies the secret and key containing the value.
+                            properties:
+                              key:
+                                description: Key in the secret to select the value from.
+                                type: string
+                              name:
+                                description: Name of the secret in the same namespace.
+                                type: string
+                            required:
+                              - key
+                              - name
+                            type: object
+                          clientSecretRef:
+                            description: SecretKeyReference specifies the secret and key containing the value.
+                            properties:
+                              key:
+                                description: Key in the secret to select the value from.
+                                type: string
+                              name:
+                                description: Name of the secret in the same namespace.
+                                type: string
+                            required:
+                              - key
+                              - name
+                            type: object
+                          issuerURL:
+                            type: string
+                        type: object
+                    required:
+                      - name
+                    type: object
+                  type: array
+              type: object
             kubeconfig:
               description: |-
                 ClusterKubeconfigData stores the kubeconfig data ready to use kubectl or other local tooling
@@ -580,6 +675,15 @@ components:
                   minimum: 24
                   type: integer
               type: object
+            mode:
+              default: Default
+              description: |-
+                Mode indicates the operational mode of the cluster.
+                Workerless clusters (e.g. Gardener etcd-only shoots) have no worker nodes and cannot schedule workloads.
+              enum:
+                - Default
+                - Workerless
+              type: string
           required:
             - accessMode
           type: object
@@ -731,6 +835,25 @@ components:
                         - key
                         - name
                       type: object
+                    extraConfig:
+                      description: ExtraConfig contains additional OIDC configuration for claim mapping and token validation behavior.
+                      properties:
+                        insecureSkipEmailVerified:
+                          default: false
+                          description: |-
+                            InsecureSkipEmailVerified, if set to true, forces the email_verified claim to true
+                            regardless of the value reported by the upstream IdP, including overriding an explicit
+                            email_verified=false. Enable only for IdPs where the email address is verified by other
+                            means, e.g. Keycloak with SAML or user federation, or providers that omit the claim
+                            entirely such as some Okta, EntraID or CloudFoundry configurations.
+                          type: boolean
+                        userIDClaim:
+                          default: login_name
+                          description: |-
+                            UserIDClaim is the claim to be used as both user ID and username.
+                            When set, it overrides both UserIDKey and UserNameKey in the dex OIDC connector config.
+                          type: string
+                      type: object
                     issuer:
                       description: Issuer is the URL of the identity service.
                       type: string
@@ -832,13 +955,14 @@ components:
               description: Description provides additional details of the organization.
               type: string
             displayName:
-              description: |-
-                DisplayName is an optional name for the organization to be displayed in the Greenhouse UI.
-                Defaults to a normalized version of metadata.name.
+              description: DisplayName is an optional name for the organization to be displayed in the Greenhouse UI.
               type: string
             mappedOrgAdminIdPGroup:
               description: MappedOrgAdminIDPGroup is the IDP group ID identifying org admins
+              minLength: 1
               type: string
+          required:
+            - mappedOrgAdminIdPGroup
           type: object
         status:
           description: OrganizationStatus defines the observed state of an Organization
@@ -1468,6 +1592,16 @@ components:
                     ReleaseNamespace is the namespace in the remote cluster to which the backend is deployed.
                     Defaults to the Greenhouse managed namespace if not set.
                   type: string
+                timeout:
+                  default: 5m
+                  description: |-
+                    Timeout is the timeout for individual Helm operations, including waiting for resources to become ready.
+                    Defaults to 5m when not set. The value must be a duration greater than 1m, using s, m, or h units.
+                  pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
+                  type: string
+                  x-kubernetes-validations:
+                    - message: timeout must be greater than 1m
+                      rule: duration(self) > duration('1m')
               required:
                 - pluginDefinitionRef
               type: object
@@ -1701,6 +1835,7 @@ components:
                 ReleaseName is the name of the helm release in the remote cluster to which the backend is deployed.
                 If the Plugin was already deployed, the Plugin's name is used as the release name.
                 If this Plugin is newly created, the releaseName is defaulted to the PluginDefinitions HelmChart name.
+                If the PluginDefinition does not exist yet when the Plugin is created, the Plugin's name is used as the release name.
               maxLength: 53
               type: string
               x-kubernetes-validations:
@@ -1711,6 +1846,16 @@ components:
                 ReleaseNamespace is the namespace in the remote cluster to which the backend is deployed.
                 Defaults to the Greenhouse managed namespace if not set.
               type: string
+            timeout:
+              default: 5m
+              description: |-
+                Timeout is the timeout for individual Helm operations, including waiting for resources to become ready.
+                Defaults to 5m when not set. The value must be a duration greater than 1m, using s, m, or h units.
+              pattern: ^([0-9]+(\.[0-9]+)?(s|m|h))+$
+              type: string
+              x-kubernetes-validations:
+                - message: timeout must be greater than 1m
+                  rule: duration(self) > duration('1m')
             waitFor:
               description: WaitFor defines other Plugins to wait for before installing this Plugin.
               items:
@@ -1825,6 +1970,13 @@ components:
             lastReconciledAt:
               description: LastReconciledAt contains the value when the reconcile was last triggered via annotation.
               type: string
+            releaseEvents:
+              description: ReleaseEvents tracks the last HelmRelease revision sent as a release event.
+              properties:
+                lastReportedDigest:
+                  description: LastReportedDigest is the HelmRelease history digest reported last, or recorded when release events were switched on.
+                  type: string
+              type: object
             statusConditions:
               description: StatusConditions contain the different conditions that constitute the status of the Plugin.
               properties:

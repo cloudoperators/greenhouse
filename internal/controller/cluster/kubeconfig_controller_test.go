@@ -4,13 +4,17 @@
 package cluster_test
 
 import (
+	"encoding/base64"
 	"fmt"
+	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/clientcmd"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	greenhouseapis "github.com/cloudoperators/greenhouse/api"
 	"github.com/cloudoperators/greenhouse/api/v1alpha1"
@@ -83,7 +87,8 @@ var _ = Describe("ClusterKubeconfig controller", Ordered, func() {
 	})
 
 	AfterAll(func() {
-		test.MustDeleteCluster(test.Ctx, test.K8sClient, &cluster)
+		clusterSecret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: clusterName, Namespace: setup.Namespace()}}
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, clusterSecret)
 		Expect(test.K8sClient.Delete(test.Ctx, oidcSecret)).To(Succeed())
 		test.EventuallyDeleted(test.Ctx, test.K8sClient, team)
 	})
@@ -147,29 +152,47 @@ var _ = Describe("ClusterKubeconfig controller", Ordered, func() {
 		}).Should(Equal("value"))
 	})
 
+	It("should set kubernetes-version label from cluster status", func() {
+		// Wait for the cluster controller to set KubernetesVersion from the envtest API server.
+		clusterWithVersion := v1alpha1.Cluster{}
+		Eventually(func(g Gomega) string {
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterWithVersion)).To(Succeed())
+			return clusterWithVersion.Status.KubernetesVersion
+		}).ShouldNot(BeEmpty())
+
+		// The kubeconfig controller must mirror the version in label-safe form (+→-).
+		expectedLabel := strings.ReplaceAll(clusterWithVersion.Status.KubernetesVersion, "+", "-")
+		Eventually(func(g Gomega) string {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			return ck.Labels[greenhouseapis.LabelKeyKubernetesVersion]
+		}).Should(Equal(expectedLabel))
+
+		// Inject a stale value directly on the ClusterKubeconfig and confirm the
+		// controller reconciles it back to the correct value.
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Labels[greenhouseapis.LabelKeyKubernetesVersion] = "stale-value"
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+
+		// Controller must reconcile it back to the correct normalized value.
+		Eventually(func(g Gomega) string {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			return ck.Labels[greenhouseapis.LabelKeyKubernetesVersion]
+		}).Should(Equal(expectedLabel))
+	})
+
 	It("should update ClusterKubeconfig when cluster secret data changes", func() {
 
-		nextKubeconfig := []byte(`
-apiVersion: v1
-clusters:
-- cluster:
-    certificate-authority-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
-    server: https://updated:9090
-  name: updated-cluster
-contexts:
-- context:
-    cluster: updated-cluster
-    user: updated-user
-  name: updated-context
-current-context: updated-context
-kind: Config
-preferences: {}
-users:
-- name: updated-user
-  user:
-    client-certificate-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
-    client-key-data: LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCkEKLS0tLS1FTkQgQ0VSVElGSUNBVEUtLS0tLQo=
-`)
+		baseCfg, err := clientcmd.Load(test.KubeConfig)
+		Expect(err).NotTo(HaveOccurred())
+		baseCluster := baseCfg.Clusters[baseCfg.Contexts[baseCfg.CurrentContext].Cluster]
+		baseCluster.Server = "https://updated:9090"
+		nextKubeconfig, err := clientcmd.Write(*baseCfg)
+		Expect(err).NotTo(HaveOccurred())
 
 		cfg, err := clientcmd.Load(nextKubeconfig)
 		Expect(err).NotTo(HaveOccurred())
@@ -291,168 +314,321 @@ users:
 		}).Should(Equal(metav1.ConditionFalse))
 	})
 
-	It("should override OIDC client ID and secret via cluster annotation using secrets", func() {
-		const (
-			overrideClientID     = "org-override-client-id"
-			overrideClientSecret = "org-override-client-secret" // #nosec G101 // not a real credential
-		)
-
-		// Create an override secret in the organization namespace
-		overrideSecret := setup.CreateSecret(test.Ctx, "override-secret-1",
-			test.WithSecretNamespace(setup.Namespace()),
-			test.WithSecretData(map[string][]byte{
-				oidcClientIDKey:     []byte(overrideClientID),
-				oidcClientSecretKey: []byte(overrideClientSecret),
-			}),
-		)
-
-		// Patch cluster with annotation referencing the secret keys
-		clusterToBeUpdated := v1alpha1.Cluster{}
-		Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterToBeUpdated)).To(Succeed())
-		if clusterToBeUpdated.Annotations == nil {
-			clusterToBeUpdated.Annotations = make(map[string]string)
-		}
-		clusterToBeUpdated.Annotations["greenhouse.sap/oidc-override"] = fmt.Sprintf(`{
-			"clientIDReference": {"name": "%s", "key": "%s"},
-			"clientSecretReference": {"name": "%s", "key": "%s"}
-		}`, overrideSecret.Name, oidcClientIDKey, overrideSecret.Name, oidcClientSecretKey)
-		Expect(test.K8sClient.Update(test.Ctx, &clusterToBeUpdated)).To(Succeed())
-
-		clusterKubeconfig := v1alpha1.ClusterKubeconfig{}
-		Eventually(func(g Gomega) string {
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterKubeconfig)).ShouldNot(HaveOccurred())
-			return clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
-		}).Should(Equal(overrideClientID))
-
-		Eventually(func(g Gomega) string {
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterKubeconfig)).ShouldNot(HaveOccurred())
-			return clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-secret"]
-		}).Should(Equal(overrideClientSecret))
-
-		// Verify other fields remain unchanged - issuer should be whatever was set in the previous test
-		Expect(clusterKubeconfig.Status.Conditions.IsReadyTrue()).To(BeTrue())
-		// Get the current organization to check what the issuer should be
-		currentOrg := &v1alpha1.Organization{}
-		Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: setup.Namespace()}, currentOrg)).To(Succeed())
-		Expect(clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["idp-issuer-url"]).Should(Equal(currentOrg.Spec.Authentication.OIDCConfig.Issuer))
-	})
-
-	It("should override OIDC client ID and secret via another cluster annotation", func() {
-		const (
-			clusterOverrideClientID     = "cluster-override-client-id"
-			clusterOverrideClientSecret = "cluster-override-client-secret" // #nosec G101 // not a real credential
-		)
-
-		// Create another override secret and update annotation
-		overrideSecret2 := setup.CreateSecret(test.Ctx, "override-secret-2",
-			test.WithSecretNamespace(setup.Namespace()),
-			test.WithSecretData(map[string][]byte{
-				oidcClientIDKey:     []byte(clusterOverrideClientID),
-				oidcClientSecretKey: []byte(clusterOverrideClientSecret),
-			}),
-		)
+	It("should override server URL via spec configOverrides", func() {
+		const overrideServer = "https://new-tenant-api.example.com:6443"
 
 		Eventually(func(g Gomega) {
-			clusterToBeUpdated := v1alpha1.Cluster{}
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterToBeUpdated)).To(Succeed())
-			if clusterToBeUpdated.Annotations == nil {
-				clusterToBeUpdated.Annotations = make(map[string]string)
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Clusters: []v1alpha1.ClusterItemOverride{
+					{Name: cluster.Name, Server: overrideServer},
+				},
 			}
-			clusterToBeUpdated.Annotations["greenhouse.sap/oidc-override"] = fmt.Sprintf(`{
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with server override")
+
+		Eventually(func(g Gomega) string {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Spec.Kubeconfig.Clusters[0].Cluster.Server
+		}).Should(Equal(overrideServer))
+
+		// Clean up for subsequent tests
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+	})
+
+	It("should override OIDC client-id inline via spec configOverrides", func() {
+		const overrideClientID = "spec-override-client-id"
+
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Users: []v1alpha1.AuthInfoOverride{
+					{
+						Name: "oidc@" + cluster.Name,
+						OIDC: &v1alpha1.OIDCConfigOverride{ClientID: overrideClientID},
+					},
+				},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with OIDC client-id override")
+
+		Eventually(func(g Gomega) string {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
+		}).Should(Equal(overrideClientID))
+
+		// client-secret remains from org
+		Eventually(func(g Gomega) string {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-secret"]
+		}).Should(Equal(oidcClientSecret))
+
+		// Clean up
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+	})
+
+	It("should override OIDC client-id via secretRef in spec configOverrides", func() {
+		const overrideClientID = "secretref-override-client-id"
+
+		overrideSecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ckc-override-secret",
+				Namespace: setup.Namespace(),
+			},
+			Data: map[string][]byte{
+				"client-id": []byte(overrideClientID),
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, overrideSecret)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(test.K8sClient.Delete(test.Ctx, overrideSecret)).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Users: []v1alpha1.AuthInfoOverride{
+					{
+						Name: "oidc@" + cluster.Name,
+						OIDC: &v1alpha1.OIDCConfigOverride{
+							ClientIDRef: &v1alpha1.SecretKeyReference{
+								Name: overrideSecret.Name,
+								Key:  "client-id",
+							},
+						},
+					},
+				},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with secretRef override")
+
+		Eventually(func(g Gomega) string {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
+		}).Should(Equal(overrideClientID))
+
+		// Clean up
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+	})
+
+	It("should override context namespace via spec configOverrides", func() {
+		const overrideNamespace = "kube-system"
+
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Contexts: []v1alpha1.ContextItemOverride{
+					{Name: cluster.Name, Namespace: overrideNamespace},
+				},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with context namespace override")
+
+		Eventually(func(g Gomega) string {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Spec.Kubeconfig.Contexts[0].Context.Namespace
+		}).Should(Equal(overrideNamespace))
+
+		// Clean up
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+	})
+
+	It("should set ReconcileFailedCondition when secretRef in configOverrides references missing secret", func() {
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Users: []v1alpha1.AuthInfoOverride{
+					{
+						Name: "oidc@" + cluster.Name,
+						OIDC: &v1alpha1.OIDCConfigOverride{
+							ClientIDRef: &v1alpha1.SecretKeyReference{
+								Name: "does-not-exist",
+								Key:  "client-id",
+							},
+						},
+					},
+				},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with bad secretRef")
+
+		Eventually(func(g Gomega) bool {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			cond := fresh.Status.Conditions.GetConditionByType(v1alpha1.KubeconfigReconcileFailedCondition)
+			return cond != nil && cond.Status == metav1.ConditionTrue
+		}).Should(BeTrue(), "ReconcileFailedCondition should be set when secretRef target is missing")
+
+		// Restore healthy state
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig configOverrides should be cleared")
+
+		Eventually(func(g Gomega) bool {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Status.Conditions.IsReadyTrue()
+		}).Should(BeTrue(), "ClusterKubeconfig should be Ready after clearing configOverrides")
+	})
+
+	It("should honor legacy oidc-override annotation on Cluster for backward compatibility", func() {
+		const (
+			legacyClientID     = "legacy-oidc-client-id"
+			legacyClientSecret = "legacy-oidc-client-secret" //nolint:gosec
+		)
+
+		legacySecret := &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "legacy-oidc-secret",
+				Namespace: setup.Namespace(),
+			},
+			Data: map[string][]byte{
+				oidcClientIDKey:     []byte(legacyClientID),
+				oidcClientSecretKey: []byte(legacyClientSecret),
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, legacySecret)).To(Succeed())
+		DeferCleanup(func() {
+			Expect(test.K8sClient.Delete(test.Ctx, legacySecret)).To(Succeed())
+		})
+
+		Eventually(func(g Gomega) {
+			cl := v1alpha1.Cluster{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &cl)).To(Succeed())
+			if cl.Annotations == nil {
+				cl.Annotations = make(map[string]string)
+			}
+			cl.Annotations["greenhouse.sap/oidc-override"] = fmt.Sprintf(`{
 				"clientIDReference": {"name": "%s", "key": "%s"},
 				"clientSecretReference": {"name": "%s", "key": "%s"}
-			}`, overrideSecret2.Name, oidcClientIDKey, overrideSecret2.Name, oidcClientSecretKey)
-			g.Expect(test.K8sClient.Update(test.Ctx, &clusterToBeUpdated)).To(Succeed())
-		}).To(Succeed(), "cluster should be updated")
+			}`, legacySecret.Name, oidcClientIDKey, legacySecret.Name, oidcClientSecretKey)
+			g.Expect(test.K8sClient.Update(test.Ctx, &cl)).To(Succeed())
+		}).Should(Succeed(), "cluster should be updated with legacy oidc-override annotation")
 
 		Eventually(func(g Gomega) string {
 			fresh := v1alpha1.ClusterKubeconfig{}
 			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
 			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
-		}).Should(Equal(clusterOverrideClientID))
+		}).Should(Equal(legacyClientID))
 
 		Eventually(func(g Gomega) string {
 			fresh := v1alpha1.ClusterKubeconfig{}
 			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
 			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-secret"]
-		}).Should(Equal(clusterOverrideClientSecret))
+		}).Should(Equal(legacyClientSecret))
+
+		// Clean up annotation
+		Eventually(func(g Gomega) {
+			cl := v1alpha1.Cluster{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &cl)).To(Succeed())
+			delete(cl.Annotations, "greenhouse.sap/oidc-override")
+			g.Expect(test.K8sClient.Update(test.Ctx, &cl)).To(Succeed())
+		}).Should(Succeed())
 	})
 
-	It("should handle partial overrides - only client ID via cluster annotation", func() {
+	It("should set ReconcileFailedCondition when configOverrides references a non-existent name", func() {
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = &v1alpha1.ClusterKubeconfigOverrides{
+				Clusters: []v1alpha1.ClusterItemOverride{
+					{Name: "does-not-exist", Server: "https://bad.example.com"},
+				},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed(), "ClusterKubeconfig should be updated with dangling cluster override")
+
+		Eventually(func(g Gomega) bool {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			cond := fresh.Status.Conditions.GetConditionByType(v1alpha1.KubeconfigReconcileFailedCondition)
+			return cond != nil && cond.Status == metav1.ConditionTrue
+		}).Should(BeTrue(), "ReconcileFailedCondition should be set for dangling cluster reference")
+
+		// Restore healthy state
+		Eventually(func(g Gomega) {
+			ck := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &ck)).To(Succeed())
+			ck.Spec.ConfigOverrides = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, &ck)).To(Succeed())
+		}).Should(Succeed())
+
+		Eventually(func(g Gomega) bool {
+			fresh := v1alpha1.ClusterKubeconfig{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
+			return fresh.Status.Conditions.IsReadyTrue()
+		}).Should(BeTrue())
+	})
+})
+
+var _ = Describe("ClusterKubeconfig controller with workload identity", func() {
+	It("should build the kubeconfig from the OIDC secret", func() {
 		const (
-			clusterOverrideClientID = "cluster-override-id"
+			clusterName  = "wi-cluster"
+			apiServerURL = "https://api.remote.example.com"
+			caCert       = "dummy-ca"
 		)
+		key := types.NamespacedName{Name: clusterName, Namespace: test.TestNamespace}
+		c := fake.NewClientBuilder().WithScheme(test.GreenhouseV1Alpha1Scheme()).
+			WithStatusSubresource(&v1alpha1.ClusterKubeconfig{}).
+			WithObjects(
+				test.NewOrganization(test.Ctx, test.TestNamespace, test.WithOIDCConfig(test.OIDCIssuer, test.OIDCSecretResource, test.OIDCClientIDKey, test.OIDCClientSecretKey)),
+				test.NewSecret(test.OIDCSecretResource, test.TestNamespace, test.WithSecretData(map[string][]byte{
+					test.OIDCClientIDKey:     []byte(test.OIDCClientID),
+					test.OIDCClientSecretKey: []byte(test.OIDCClientSecret),
+				})),
+				test.NewCluster(test.Ctx, clusterName, test.TestNamespace, test.WithClusterAnnotations(map[string]string{
+					greenhouseapis.ClusterWorkloadIdentityAnnotation: greenhouseapis.ClusterWorkloadIdentityEnabled,
+				})),
+				test.NewSecret(clusterName, test.TestNamespace,
+					test.WithSecretType(greenhouseapis.SecretTypeOIDCConfig),
+					test.WithSecretAnnotations(map[string]string{greenhouseapis.SecretAPIServerURLAnnotation: apiServerURL}),
+					test.WithSecretData(map[string][]byte{
+						greenhouseapis.SecretAPIServerCAKey: []byte(base64.StdEncoding.EncodeToString([]byte(caCert))),
+					})),
+			).Build()
 
-		// Create a secret with only client ID key
-		overrideSecret3 := setup.CreateSecret(test.Ctx, "override-secret-3",
-			test.WithSecretNamespace(setup.Namespace()),
-			test.WithSecretData(map[string][]byte{
-				oidcClientIDKey: []byte(clusterOverrideClientID),
-			}),
-		)
-
-		clusterToBeUpdated := v1alpha1.Cluster{}
-		Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterToBeUpdated)).To(Succeed())
-		if clusterToBeUpdated.Annotations == nil {
-			clusterToBeUpdated.Annotations = make(map[string]string)
-		}
-		clusterToBeUpdated.Annotations["greenhouse.sap/oidc-override"] = fmt.Sprintf(`{
-			"clientIDReference": {"name": "%s", "key": "%s"}
-		}`, overrideSecret3.Name, oidcClientIDKey)
-		Expect(test.K8sClient.Update(test.Ctx, &clusterToBeUpdated)).To(Succeed())
-
-		Eventually(func(g Gomega) string {
-			fresh := v1alpha1.ClusterKubeconfig{}
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
-			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
-		}).Should(Equal(clusterOverrideClientID))
-
-		// Client secret should remain from organization secret
-		Eventually(func(g Gomega) string {
-			fresh := v1alpha1.ClusterKubeconfig{}
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &fresh)).ShouldNot(HaveOccurred())
-			return fresh.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-secret"]
-		}).Should(Equal(oidcClientSecret))
-	})
-
-	It("should handle partial overrides - only client ID via cluster annotation (second case)", func() {
-		const overrideID = "org-partial-override-client-id"
-
-		// Create another secret with only client ID
-		overrideSecret4 := setup.CreateSecret(test.Ctx, "override-secret-4",
-			test.WithSecretNamespace(setup.Namespace()),
-			test.WithSecretData(map[string][]byte{
-				oidcClientIDKey: []byte(overrideID),
-			}),
-		)
-
-		clusterToBeUpdated := v1alpha1.Cluster{}
-		Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterToBeUpdated)).To(Succeed())
-		if clusterToBeUpdated.Annotations == nil {
-			clusterToBeUpdated.Annotations = make(map[string]string)
-		}
-		clusterToBeUpdated.Annotations["greenhouse.sap/oidc-override"] = fmt.Sprintf(`{
-			"clientIDReference": {"name": "%s", "key": "%s"}
-		}`, overrideSecret4.Name, oidcClientIDKey)
-		Expect(test.K8sClient.Update(test.Ctx, &clusterToBeUpdated)).To(Succeed())
+		_, err := (&clusterpkg.KubeconfigReconciler{Client: c}).Reconcile(test.Ctx, ctrl.Request{NamespacedName: key})
+		Expect(err).NotTo(HaveOccurred())
 
 		clusterKubeconfig := v1alpha1.ClusterKubeconfig{}
-		Eventually(func(g Gomega) string {
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterKubeconfig)).ShouldNot(HaveOccurred())
-			return clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-id"]
-		}).Should(Equal(overrideID))
-
-		// Client secret should fall back to the secret value (from earlier in the test suite)
-		Eventually(func(g Gomega) string {
-			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: cluster.Name, Namespace: setup.Namespace()}, &clusterKubeconfig)).ShouldNot(HaveOccurred())
-			return clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["client-secret"]
-		}).Should(Equal(oidcClientSecret))
-
-		// Verify other fields remain unchanged
+		Expect(c.Get(test.Ctx, key, &clusterKubeconfig)).To(Succeed())
 		Expect(clusterKubeconfig.Status.Conditions.IsReadyTrue()).To(BeTrue())
-		// Get the current organization to check what the issuer should be
-		currentOrg := &v1alpha1.Organization{}
-		Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: setup.Namespace()}, currentOrg)).To(Succeed())
-		Expect(clusterKubeconfig.Spec.Kubeconfig.AuthInfo[0].AuthInfo.AuthProvider.Config["idp-issuer-url"]).Should(Equal(currentOrg.Spec.Authentication.OIDCConfig.Issuer))
+		Expect(clusterKubeconfig.Spec.Kubeconfig.Clusters).To(HaveLen(1))
+		Expect(clusterKubeconfig.Spec.Kubeconfig.Clusters[0].Cluster.Server).To(Equal(apiServerURL))
+		Expect(clusterKubeconfig.Spec.Kubeconfig.Clusters[0].Cluster.CertificateAuthorityData).To(Equal([]byte(caCert)))
 	})
 })

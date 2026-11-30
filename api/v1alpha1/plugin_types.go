@@ -38,10 +38,20 @@ type PluginSpec struct {
 	// ReleaseName is the name of the helm release in the remote cluster to which the backend is deployed.
 	// If the Plugin was already deployed, the Plugin's name is used as the release name.
 	// If this Plugin is newly created, the releaseName is defaulted to the PluginDefinitions HelmChart name.
+	// If the PluginDefinition does not exist yet when the Plugin is created, the Plugin's name is used as the release name.
 	// +Optional
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="ReleaseName is immutable"
 	// +kubebuilder:validation:MaxLength=53
 	ReleaseName string `json:"releaseName,omitempty"`
+
+	// Timeout is the timeout for individual Helm operations, including waiting for resources to become ready.
+	// Defaults to 5m when not set. The value must be a duration greater than 1m, using s, m, or h units.
+	// +Optional
+	// +kubebuilder:default="5m"
+	// +kubebuilder:validation:Type=string
+	// +kubebuilder:validation:Pattern="^([0-9]+(\\.[0-9]+)?(s|m|h))+$"
+	// +kubebuilder:validation:XValidation:rule="duration(self) > duration('1m')",message="timeout must be greater than 1m"
+	Timeout *metav1.Duration `json:"timeout,omitempty"`
 
 	// DeletionPolicy defines how Helm Releases created by a Plugin are handled upon deletion of the Plugin.
 	// Supported values are "Delete" and "Retain". If not set, defaults to "Delete".
@@ -168,9 +178,15 @@ const (
 	// ClusterAccessFailedReason is set when the controller cannot access the target cluster.
 	ClusterAccessFailedReason greenhousemetav1alpha1.ConditionReason = "ClusterAccessFailed"
 
+	// ClusterPayloadNotSchedulableReason is set when the target cluster's PayloadSchedulable condition is False.
+	ClusterPayloadNotSchedulableReason greenhousemetav1alpha1.ConditionReason = "ClusterPayloadNotSchedulable"
+
 	// ImageReplicationFailedReason is set on HelmReleaseCreatedCondition when container image
 	// pre-replication to the configured mirror registry has failed.
 	ImageReplicationFailedReason greenhousemetav1alpha1.ConditionReason = "ImageReplicationFailed"
+
+	// ReleaseEventSentCondition reflects whether the latest HelmRelease revision was sent as a release event.
+	ReleaseEventSentCondition greenhousemetav1alpha1.ConditionType = "ReleaseEventSent"
 )
 
 // PluginStatus defines the observed state of Plugin
@@ -210,6 +226,15 @@ type PluginStatus struct {
 	// Used to skip redundant replication on subsequent reconciliations.
 	// +Optional
 	ImageReplication []string `json:"imageReplication,omitempty"`
+
+	// ReleaseEvents tracks the last HelmRelease revision sent as a release event.
+	ReleaseEvents *ReleaseEventsStatus `json:"releaseEvents,omitempty"`
+}
+
+// ReleaseEventsStatus is the release events state of a Plugin.
+type ReleaseEventsStatus struct {
+	// LastReportedDigest is the HelmRelease history digest reported last, or recorded when release events were switched on.
+	LastReportedDigest string `json:"lastReportedDigest,omitempty"`
 }
 
 // ServiceType defines the type of exposed service.

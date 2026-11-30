@@ -5,11 +5,13 @@ package plugin
 
 import (
 	"encoding/json"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	. "github.com/onsi/gomega/gstruct"
 
+	fluxstatus "github.com/fluxcd/cli-utils/pkg/kstatus/status"
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	fluxmeta "github.com/fluxcd/pkg/apis/meta"
 	corev1 "k8s.io/api/core/v1"
@@ -17,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -234,6 +237,35 @@ var _ = Describe("Flux Plugin Controller", Ordered, func() {
 			g.Expect(err).ToNot(HaveOccurred(), "failed to get HelmRelease")
 		}).Should(Succeed())
 
+		By("using the default Helm release timeout")
+		Expect(release.GetTimeout().Duration).To(Equal(5 * time.Minute))
+
+		By("applying changes to only spec.timeout")
+		for _, expected := range []time.Duration{15 * time.Minute, 20 * time.Minute} {
+			Eventually(func(g Gomega) {
+				g.Expect(test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(testPlugin), testPlugin)).To(Succeed())
+				testPlugin.Spec.Timeout = &metav1.Duration{Duration: expected}
+				g.Expect(test.K8sClient.Update(test.Ctx, testPlugin)).To(Succeed())
+			}).Should(Succeed())
+			Eventually(func(g Gomega) {
+				g.Expect(test.K8sClient.Get(test.Ctx, releaseKey, release)).To(Succeed())
+				g.Expect(release.GetTimeout().Duration).To(Equal(expected))
+				g.Expect(release.GetInstall().GetTimeout(release.GetTimeout()).Duration).To(Equal(expected))
+				g.Expect(release.GetUpgrade().GetTimeout(release.GetTimeout()).Duration).To(Equal(expected))
+			}).Should(Succeed())
+		}
+
+		By("restoring the default when spec.timeout is removed")
+		Eventually(func(g Gomega) {
+			g.Expect(test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(testPlugin), testPlugin)).To(Succeed())
+			testPlugin.Spec.Timeout = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, testPlugin)).To(Succeed())
+		}).Should(Succeed())
+		Eventually(func(g Gomega) {
+			g.Expect(test.K8sClient.Get(test.Ctx, releaseKey, release)).To(Succeed())
+			g.Expect(release.GetTimeout().Duration).To(Equal(5 * time.Minute))
+		}).Should(Succeed())
+
 		By("ensuring Plugin dependencies has been resolved and set on the HelmRelease")
 		Expect(release.Spec.DependsOn).To(ContainElement(helmv2.DependencyReference{Name: "dependent-plugin-1"}),
 			"Flux HelmRelease should have the dependency for global plugin's release set")
@@ -427,6 +459,83 @@ var _ = Describe("Flux Plugin Controller", Ordered, func() {
 		}).Should(Succeed())
 	})
 
+	It("should surface the Released condition message when HelmRelease is stalled", func() {
+		stalledPlugin := test.NewPlugin(test.Ctx, "test-stalled-detail", test.TestNamespace,
+			test.WithCluster("test-flux-cluster"),
+			test.WithClusterPluginDefinition("test-flux-plugindefinition"),
+			test.WithReleaseName("release-stalled-detail"),
+			test.WithReleaseNamespace(test.TestNamespace),
+			test.WithPluginLabel(greenhouseapis.LabelKeyOwnedBy, testPluginTeam.Name),
+		)
+
+		By("creating the Plugin")
+		Expect(test.K8sClient.Create(test.Ctx, stalledPlugin)).To(Succeed())
+
+		By("waiting for the HelmRelease to be created")
+		helmRelease := &helmv2.HelmRelease{}
+		releaseKey := types.NamespacedName{Name: stalledPlugin.Name, Namespace: stalledPlugin.Namespace}
+		Eventually(func(g Gomega) {
+			err := test.K8sClient.Get(test.Ctx, releaseKey, helmRelease)
+			g.Expect(err).ToNot(HaveOccurred(), "HelmRelease should be created")
+		}).Should(Succeed())
+
+		By("simulating Flux reporting a stalled HelmRelease with a detailed Released condition")
+		Eventually(func(g Gomega) {
+			err := test.K8sClient.Get(test.Ctx, releaseKey, helmRelease)
+			g.Expect(err).ToNot(HaveOccurred())
+			helmRelease.Status.Conditions = []metav1.Condition{
+				{
+					Type:               "Ready",
+					Status:             metav1.ConditionFalse,
+					Reason:             "RetriesExceeded",
+					Message:            "Failed to install after 4 attempt(s)",
+					ObservedGeneration: helmRelease.Generation,
+					LastTransitionTime: metav1.Now(),
+				},
+				{
+					Type:               string(fluxstatus.ConditionStalled),
+					Status:             metav1.ConditionTrue,
+					Reason:             "RetriesExceeded",
+					Message:            "Failed to install after 4 attempt(s)",
+					ObservedGeneration: helmRelease.Generation,
+					LastTransitionTime: metav1.Now(),
+				},
+				{
+					Type:               helmv2.ReleasedCondition,
+					Status:             metav1.ConditionFalse,
+					Reason:             "InstallFailed",
+					Message:            `Helm install failed for release test/release-stalled-detail: namespaces "some-namespace" not found`,
+					ObservedGeneration: helmRelease.Generation,
+					LastTransitionTime: metav1.Now(),
+				},
+			}
+			err = test.K8sClient.Status().Update(test.Ctx, helmRelease)
+			g.Expect(err).ToNot(HaveOccurred())
+		}).Should(Succeed())
+
+		By("verifying HelmReleaseDeployed shows the short stalled summary")
+		Eventually(func(g Gomega) {
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(stalledPlugin), stalledPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+			cond := stalledPlugin.Status.GetConditionByType(greenhousev1alpha1.HelmReleaseDeployedCondition)
+			g.Expect(cond).ToNot(BeNil())
+			g.Expect(cond.IsFalse()).To(BeTrue())
+			g.Expect(cond.Reason).To(Equal(greenhousev1alpha1.FluxHelmReleaseStalledReason))
+			g.Expect(cond.Message).To(Equal("Failed to install after 4 attempt(s)"))
+		}).Should(Succeed())
+
+		By("verifying Ready surfaces the detailed Released condition message")
+		Eventually(func(g Gomega) {
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(stalledPlugin), stalledPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+			cond := stalledPlugin.Status.GetConditionByType(greenhousemetav1alpha1.ReadyCondition)
+			g.Expect(cond).ToNot(BeNil())
+			g.Expect(cond.IsFalse()).To(BeTrue())
+			g.Expect(cond.Reason).To(Equal(greenhousev1alpha1.FluxHelmReleaseStalledReason))
+			g.Expect(cond.Message).To(ContainSubstring(`namespaces "some-namespace" not found`))
+		}).Should(Succeed())
+	})
+
 	It("should surface HelmRelease uninstall failure as a status condition", func() {
 		failPlugin := test.NewPlugin(test.Ctx, "test-uninstall-failure", test.TestNamespace,
 			test.WithCluster("test-flux-cluster"),
@@ -511,4 +620,28 @@ var _ = Describe("Flux Plugin Controller", Ordered, func() {
 		}).Should(Succeed())
 		Expect(test.K8sClient.Delete(test.Ctx, helmRelease)).To(Or(Succeed(), MatchError(ContainSubstring("not found"))))
 	})
+})
+
+var _ = Describe("EnsureFluxCreated", func() {
+	DescribeTable("should report option values the PluginDefinition rejects",
+		func(opts ...func(*greenhousev1alpha1.ClusterPluginDefinition)) {
+			opts = append(opts, test.AppendPluginOption(greenhousev1alpha1.PluginOption{Name: "replicaCount", Type: greenhousev1alpha1.PluginOptionTypeInt}))
+			pluginDefinition := test.NewClusterPluginDefinition(test.Ctx, "test-definition", opts...)
+			pluginDefinition.SetCondition(greenhousemetav1alpha1.TrueCondition(greenhousemetav1alpha1.ReadyCondition, "", ""))
+			plugin := test.NewPlugin(test.Ctx, "test-plugin", test.TestNamespace,
+				test.WithClusterPluginDefinition(pluginDefinition.Name),
+				test.WithPluginOptionValue("replicaCount", test.MustReturnJSONFor("x")))
+			r := &PluginReconciler{Client: fake.NewClientBuilder().WithScheme(test.GreenhouseV1Alpha1Scheme()).WithObjects(pluginDefinition).Build()}
+
+			_, result, err := r.EnsureFluxCreated(test.Ctx, plugin)
+			Expect(err).To(HaveOccurred(), "there should be an error for the invalid option value")
+			Expect(result).To(Equal(lifecycle.Failed), "the reconcile result should be failed")
+			helmReleaseCreated := plugin.Status.GetConditionByType(greenhousev1alpha1.HelmReleaseCreatedCondition)
+			Expect(helmReleaseCreated).ToNot(BeNil(), "HelmReleaseCreated condition should be set")
+			Expect(helmReleaseCreated.Reason).To(Equal(greenhousev1alpha1.PluginOptionValueInvalidReason),
+				"HelmReleaseCreated reason should be PluginOptionValueInvalid")
+		},
+		Entry("backed by a Helm chart"),
+		Entry("UI-only", test.WithoutHelmChart(), test.WithUIApplication(&greenhousev1alpha1.UIApplicationReference{Name: "test-ui-app", Version: "0.0.1"})),
+	)
 })

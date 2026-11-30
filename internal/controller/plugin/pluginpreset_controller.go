@@ -13,11 +13,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
@@ -30,6 +32,7 @@ import (
 	"github.com/cloudoperators/greenhouse/internal/common"
 	"github.com/cloudoperators/greenhouse/internal/util"
 	"github.com/cloudoperators/greenhouse/pkg/lifecycle"
+	"github.com/cloudoperators/greenhouse/pkg/predicates"
 )
 
 // presetExposedConditions contains the conditions that are exposed in the PluginPreset's StatusConditions.
@@ -47,7 +50,9 @@ var presetExposedConditions = []greenhousemetav1alpha1.ConditionType{
 type PluginPresetReconciler struct {
 	client.Client
 	recorder                    events.EventRecorder
+	MaxConcurrentReconciles     int
 	ExpressionEvaluationEnabled bool
+	IntegrationEnabled          bool
 }
 
 //+kubebuilder:rbac:groups=greenhouse.sap,resources=pluginpresets,verbs=get;list;watch;update
@@ -69,9 +74,9 @@ func (r *PluginPresetReconciler) SetupWithManager(name string, mgr ctrl.Manager)
 		Owns(&greenhousev1alpha1.Plugin{}, builder.WithPredicates(
 			predicate.Or(
 				predicate.GenerationChangedPredicate{},
-				clientutil.PredicatePluginWithStatusReadyChange(),
+				predicates.PredicatePluginWithStatusReadyChange(),
 			),
-			clientutil.PredicateIgnoreDeletingResources(),
+			predicates.PredicateIgnoreDeletingResources(),
 		)).
 		// Clusters and teams are passed as values to each Helm operation. Reconcile on change.
 		Watches(&greenhousev1alpha1.Cluster{}, handler.EnqueueRequestsFromMapFunc(r.enqueueAllPluginPresetsInNamespace),
@@ -80,6 +85,23 @@ func (r *PluginPresetReconciler) SetupWithManager(name string, mgr ctrl.Manager)
 		Watches(&greenhousev1alpha1.PluginDefinition{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePluginPresetsForPluginDefinition), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
 		// If a ClusterPluginDefinition was changed, reconcile relevant PluginPresets.
 		Watches(&greenhousev1alpha1.ClusterPluginDefinition{}, handler.EnqueueRequestsFromMapFunc(r.enqueuePluginPresetsForClusterPluginDefinition), builder.WithPredicates(predicate.GenerationChangedPredicate{})).
+		// If a PluginPreset changes, reconcile all PluginPresets in the namespace
+		// so that consumers with valueFrom.ref references pick up the change.
+		Watches(&greenhousev1alpha1.PluginPreset{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueReferencingPluginPresets),
+			builder.WithPredicates(predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				predicate.LabelChangedPredicate{},
+			))).
+		// A selector follows the Plugin's labels and an expression can read its status, neither bumps the generation.
+		Watches(&greenhousev1alpha1.Plugin{},
+			handler.EnqueueRequestsFromMapFunc(r.enqueueReferencingPluginPresetsForPlugin),
+			builder.WithPredicates(predicate.Or(
+				predicate.GenerationChangedPredicate{},
+				predicate.LabelChangedPredicate{},
+				predicates.PredicatePluginWithStatusChange(),
+			))).
+		WithOptions(controller.Options{MaxConcurrentReconciles: r.MaxConcurrentReconciles}).
 		Complete(r)
 }
 
@@ -226,6 +248,15 @@ func (r *PluginPresetReconciler) reconcilePluginPreset(ctx context.Context, pres
 			return err
 		}
 
+		// Resolve values before CreateOrUpdate so errors can be collected per cluster
+		presetWithOverrides := applyOverridesToPreset(preset, cluster.GetName())
+		resolvedValues, err := r.resolvePluginOptionValuesForPreset(ctx, presetWithOverrides, &cluster)
+		if err != nil {
+			failedPlugins = append(failedPlugins, plugin.Name+": "+err.Error())
+			allErrs = append(allErrs, err)
+			continue
+		}
+
 		_, err = controllerutil.CreateOrUpdate(ctx, r.Client, plugin, func() error {
 			// Label the plugin with the managed resource label to identify it as managed by the PluginPreset.
 			// Keep any existing labels.
@@ -241,14 +272,6 @@ func (r *PluginPresetReconciler) reconcilePluginPreset(ctx context.Context, pres
 			}
 
 			releaseName := getReleaseName(plugin, preset)
-
-			// Apply overrides first, then resolve expressions
-			presetWithOverrides := applyOverridesToPreset(preset, cluster.GetName())
-
-			resolvedValues, err := r.resolvePluginOptionValuesForPreset(ctx, presetWithOverrides, &cluster)
-			if err != nil {
-				return fmt.Errorf("failed to resolve option values for plugin %s: %w", plugin.Name, err)
-			}
 
 			plugin.Spec = pluginSpecFromPluginPreset(preset, cluster.GetName())
 			plugin.Spec.OptionValues = resolvedValues
@@ -485,6 +508,154 @@ func (r *PluginPresetReconciler) enqueuePluginPresetsForClusterPluginDefinition(
 	)
 }
 
+// enqueueReferencingPluginPresetsForPlugin enqueues PluginPresets that reference
+// the changed Plugin via valueFrom.ref (by name or label selector).
+func (r *PluginPresetReconciler) enqueueReferencingPluginPresetsForPlugin(ctx context.Context, obj client.Object) []ctrl.Request {
+	if !r.IntegrationEnabled {
+		return nil
+	}
+
+	logger := ctrl.LoggerFrom(ctx)
+	changedPlugin := obj.(*greenhousev1alpha1.Plugin)
+
+	allPresets := &greenhousev1alpha1.PluginPresetList{}
+	if err := r.List(ctx, allPresets, client.InNamespace(obj.GetNamespace())); err != nil {
+		logger.Error(err, "failed to list PluginPresets for Plugin reference matching")
+		return nil
+	}
+
+	var requests []ctrl.Request
+	for i := range allPresets.Items {
+		preset := &allPresets.Items[i]
+		matches, err := presetReferencesPlugin(preset, changedPlugin)
+		if err != nil {
+			logger.Error(err, "failed to check Plugin references", "preset", preset.Name, "plugin", changedPlugin.Name)
+			continue
+		}
+		if matches {
+			requests = append(requests, ctrl.Request{
+				NamespacedName: client.ObjectKeyFromObject(preset),
+			})
+		}
+	}
+	return requests
+}
+
+// presetReferencesPlugin returns true if the preset references the target Plugin
+// via valueFrom.ref (either by name or by label selector).
+func presetReferencesPlugin(preset *greenhousev1alpha1.PluginPreset, target *greenhousev1alpha1.Plugin) (bool, error) {
+	for _, ov := range refOptionValues(preset) {
+		if ov.ValueFrom == nil || ov.ValueFrom.Ref == nil {
+			continue
+		}
+		ref := ov.ValueFrom.Ref
+		refKind := ref.Kind
+		if refKind == "" {
+			refKind = greenhousev1alpha1.PluginPresetKind
+		}
+		if refKind != greenhousev1alpha1.PluginKind {
+			continue
+		}
+
+		if ref.Name != "" && ref.Name == target.Name {
+			return true, nil
+		}
+
+		if ref.Selector != nil {
+			selector, err := metav1.LabelSelectorAsSelector(ref.Selector)
+			if err != nil {
+				return false, fmt.Errorf("failed to parse selector in PluginPreset %s: %w", preset.Name, err)
+			}
+			if selector.Matches(labels.Set(target.GetLabels())) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// enqueueReferencingPluginPresets enqueues only PluginPresets that reference
+// the changed PluginPreset via valueFrom.ref (by name or label selector),
+// so that consumers pick up changes in referenced presets.
+func (r *PluginPresetReconciler) enqueueReferencingPluginPresets(ctx context.Context, obj client.Object) []ctrl.Request {
+	if !r.IntegrationEnabled {
+		return nil
+	}
+
+	logger := ctrl.LoggerFrom(ctx)
+	changedPreset := obj.(*greenhousev1alpha1.PluginPreset)
+
+	allPresets := &greenhousev1alpha1.PluginPresetList{}
+	if err := r.List(ctx, allPresets, client.InNamespace(obj.GetNamespace())); err != nil {
+		logger.Error(err, "failed to list PluginPresets for reference matching")
+		return nil
+	}
+
+	var requests []ctrl.Request
+	for i := range allPresets.Items {
+		preset := &allPresets.Items[i]
+		// Skip the changed preset itself
+		if preset.Name == changedPreset.Name {
+			continue
+		}
+		matches, err := presetReferences(preset, changedPreset)
+		if err != nil {
+			logger.Error(err, "failed to check references", "consumer", preset.Name, "target", changedPreset.Name)
+			continue
+		}
+		if matches {
+			requests = append(requests, ctrl.Request{
+				NamespacedName: client.ObjectKeyFromObject(preset),
+			})
+		}
+	}
+
+	return requests
+}
+
+// presetReferences returns true if the consumer preset references the target preset
+// via valueFrom.ref (either by name or by label selector).
+func presetReferences(consumer, target *greenhousev1alpha1.PluginPreset) (bool, error) {
+	for _, ov := range refOptionValues(consumer) {
+		if ov.ValueFrom == nil || ov.ValueFrom.Ref == nil {
+			continue
+		}
+
+		ref := ov.ValueFrom.Ref
+		refKind := ref.Kind
+		if refKind == "" {
+			refKind = greenhousev1alpha1.PluginPresetKind
+		}
+		if refKind != greenhousev1alpha1.PluginPresetKind {
+			continue
+		}
+
+		if ref.Name != "" && ref.Name == target.Name {
+			return true, nil
+		}
+
+		if ref.Selector != nil {
+			selector, err := metav1.LabelSelectorAsSelector(ref.Selector)
+			if err != nil {
+				return false, fmt.Errorf("failed to parse selector in PluginPreset %s: %w", consumer.Name, err)
+			}
+			if selector.Matches(labels.Set(target.GetLabels())) {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// refOptionValues returns a preset's option values, including those in its cluster overrides.
+func refOptionValues(preset *greenhousev1alpha1.PluginPreset) []greenhousev1alpha1.PluginPresetPluginOptionValue {
+	optionValues := slices.Clone(preset.Spec.Plugin.OptionValues)
+	for _, override := range preset.Spec.ClusterOptionOverrides {
+		optionValues = append(optionValues, override.Overrides...)
+	}
+	return optionValues
+}
+
 // listPluginPresetsAsReconcileRequests returns a list of reconcile requests for all PluginPresets that match the given list options.
 func listPluginPresetAsReconcileRequests(ctx context.Context, c client.Client, listOpts ...client.ListOption) []ctrl.Request {
 	var allPluginPresets = new(greenhousev1alpha1.PluginPresetList)
@@ -528,6 +699,7 @@ func pluginSpecFromPluginPreset(preset *greenhousev1alpha1.PluginPreset, cluster
 		DisplayName:         preset.Spec.Plugin.DisplayName,
 		OptionValues:        util.ConvertToPluginOptionValues(preset.Spec.Plugin.OptionValues),
 		ReleaseNamespace:    preset.Spec.Plugin.ReleaseNamespace,
+		Timeout:             preset.Spec.Plugin.Timeout,
 		DeletionPolicy:      preset.Spec.Plugin.DeletionPolicy,
 		IgnoreDifferences:   preset.Spec.Plugin.IgnoreDifferences,
 		// Set the cluster name to the name of the cluster. The PluginSpec contained in the PluginPreset does not have a cluster name.

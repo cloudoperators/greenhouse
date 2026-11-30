@@ -4,7 +4,10 @@
 package plugin
 
 import (
+	"encoding/json"
+	"errors"
 	"slices"
+	"time"
 
 	helmv2 "github.com/fluxcd/helm-controller/api/v2"
 	. "github.com/onsi/ginkgo/v2"
@@ -640,6 +643,43 @@ var _ = Describe("PluginPreset Controller Lifecycle", Ordered, func() {
 		test.EventuallyDeleted(test.Ctx, test.K8sClient, pluginPreset)
 	})
 
+	It("should propagate Helm release timeout changes and removal from PluginPreset to Plugin", func() {
+		preset := test.NewPluginPreset("timeout-propagation", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPluginPresetPluginSpec(pluginPresetPluginSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{MatchLabels: map[string]string{"cluster": clusterA}}))
+		preset.Spec.Plugin.Timeout = &metav1.Duration{Duration: 15 * time.Minute}
+		Expect(test.K8sClient.Create(test.Ctx, preset)).To(Succeed())
+		DeferCleanup(test.EventuallyDeleted, test.Ctx, test.K8sClient, preset)
+		pluginKey := types.NamespacedName{Name: preset.Name + "-" + clusterA, Namespace: preset.Namespace}
+		assertTimeout := func(timeout *metav1.Duration, expected time.Duration) {
+			GinkgoHelper()
+			Eventually(func(g Gomega) {
+				plugin := &greenhousev1alpha1.Plugin{}
+				g.Expect(test.K8sClient.Get(test.Ctx, pluginKey, plugin)).To(Succeed())
+				g.Expect(plugin.Spec.Timeout).To(Equal(timeout))
+				release := &helmv2.HelmRelease{}
+				g.Expect(test.K8sClient.Get(test.Ctx, pluginKey, release)).To(Succeed())
+				g.Expect(release.GetTimeout().Duration).To(Equal(expected))
+			}).Should(Succeed())
+		}
+		assertTimeout(&metav1.Duration{Duration: 15 * time.Minute}, 15*time.Minute)
+		Eventually(func(g Gomega) {
+			g.Expect(test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(preset), preset)).To(Succeed())
+			preset.Spec.Plugin.Timeout = &metav1.Duration{Duration: 20 * time.Minute}
+			g.Expect(test.K8sClient.Update(test.Ctx, preset)).To(Succeed())
+		}).Should(Succeed())
+		Expect(test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(preset), preset)).To(Succeed())
+		Expect(preset.Spec.Plugin.Timeout).To(Equal(&metav1.Duration{Duration: 20 * time.Minute}))
+		assertTimeout(&metav1.Duration{Duration: 20 * time.Minute}, 20*time.Minute)
+		Eventually(func(g Gomega) {
+			g.Expect(test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(preset), preset)).To(Succeed())
+			preset.Spec.Plugin.Timeout = nil
+			g.Expect(test.K8sClient.Update(test.Ctx, preset)).To(Succeed())
+		}).Should(Succeed())
+		assertTimeout(&metav1.Duration{Duration: 5 * time.Minute}, 5*time.Minute)
+	})
+
 	It("should successfully resolve and set plugin dependencies from PluginPreset to Plugin", func() {
 		By("ensuring a Plugin Preset has been created")
 		pluginPreset := test.NewPluginPreset(pluginPresetName+"-wait-for", test.TestNamespace,
@@ -876,17 +916,6 @@ var _ = Describe("PluginPreset Controller Lifecycle", Ordered, func() {
 			Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
 		}
 		Expect(test.K8sClient.Create(test.Ctx, pluginPreset)).To(Succeed(), "failed to create PluginPreset")
-
-		By("ensuring PluginFailedCondition is set due to missing PluginDefinition")
-		Eventually(func(g Gomega) {
-			presetKey := types.NamespacedName{Name: pluginPresetName + "-missing-def", Namespace: test.TestNamespace}
-			g.Expect(test.K8sClient.Get(test.Ctx, presetKey, pluginPreset)).To(Succeed())
-			pluginFailedCondition := pluginPreset.Status.GetConditionByType(greenhousev1alpha1.PluginFailedCondition)
-			g.Expect(pluginFailedCondition).ToNot(BeNil(), "PluginFailedCondition should be set")
-			g.Expect(pluginFailedCondition.Status).To(Equal(metav1.ConditionTrue), "PluginFailedCondition should be true")
-			g.Expect(pluginFailedCondition.Message).To(ContainSubstring(nonExistingDefinitionName),
-				"PluginFailedCondition message should reference the non-existing PluginDefinition")
-		}).Should(Succeed(), "PluginPreset should reflect the missing PluginDefinition in its status")
 
 		By("ensuring PluginDefinitionNotFoundCondition is set due to missing PluginDefinition")
 		Eventually(func(g Gomega) {
@@ -1193,6 +1222,51 @@ var _ = Describe("PluginPreset Controller Lifecycle", Ordered, func() {
 			"error should mention the option name")
 	})
 
+	It("should return error when valueFrom.ref is set but IntegrationEnabled is false", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: false,
+		}
+		preset := &greenhousev1alpha1.PluginPreset{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ref-flag-off-test",
+				Namespace: test.TestNamespace,
+			},
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{
+							Name:  "direct.value",
+							Value: test.MustReturnJSONFor("works"),
+						},
+						{
+							Name: "test.reference",
+							ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+								Ref: &greenhousev1alpha1.ExternalValueSource{
+									Kind:       greenhousev1alpha1.PluginPresetKind,
+									Name:       "source-plugin",
+									Expression: "spec.plugin.optionValues[0].value",
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "test-cluster",
+				Namespace: test.TestNamespace,
+			},
+		}
+		_, err := reconciler.resolvePluginOptionValuesForPreset(test.Ctx, preset, cluster)
+		Expect(err).To(HaveOccurred(), "should return error when valueFrom.ref exists but flag is disabled")
+		Expect(err.Error()).To(ContainSubstring("integrationEnabled"),
+			"error should mention the flag")
+		Expect(err.Error()).To(ContainSubstring("test.reference"),
+			"error should mention the option name")
+	})
+
 	It("should succeed when no expressions and flag is disabled", func() {
 		reconciler := &PluginPresetReconciler{
 			Client:                      test.K8sClient,
@@ -1236,9 +1310,1904 @@ var _ = Describe("PluginPreset Controller Lifecycle", Ordered, func() {
 		Expect(result[1].Value).To(Equal(test.MustReturnJSONFor(42)))
 	})
 
+	It("`should resolve valueFrom.ref pointing to another PluginPreset with expression`", func() {
+		By("creating source PluginPreset with expression")
+		sourceExpressionStr := `"generated-${global.greenhouse.clusterName}"`
+		srcPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-ref-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{
+					Name:  "myRequiredOption",
+					Value: test.MustReturnJSONFor("myValue"),
+				},
+				{
+					Name:       "source.value",
+					Expression: &sourceExpressionStr,
+				},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(srcPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"cluster": clusterA,
+				},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin to be created with resolved expression")
+		sourcePluginName := types.NamespacedName{Name: "ref-source-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, sourcePluginName, sourcePlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			var found bool
+			for _, ov := range sourcePlugin.Spec.OptionValues {
+				if ov.Name == "source.value" {
+					found = true
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"generated-` + clusterA + `"`))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed(), "Source Plugin should have resolved expression")
+
+		By("creating consumer PluginPreset that references source")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-ref-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{
+					Name:  "myRequiredOption",
+					Value: test.MustReturnJSONFor("myValue"),
+				},
+				{
+					Name: "consumer.value",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-source",
+							Expression: `${spec.plugin.optionValues.filter(v, v.name == "source.value")[0].value}`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"cluster": clusterA,
+				},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has resolved reference")
+		consumerPluginName := types.NamespacedName{Name: "ref-consumer-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.value" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil(), "ValueFrom should be resolved")
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"generated-` + clusterA + `"`))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed(), "Consumer Plugin should have resolved reference")
+
+		By("verifying both values match")
+		sourcePlugin := &greenhousev1alpha1.Plugin{}
+		Expect(test.K8sClient.Get(test.Ctx, sourcePluginName, sourcePlugin)).To(Succeed())
+		consumerPlugin := &greenhousev1alpha1.Plugin{}
+		Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+
+		var sourceVal, consumerVal string
+		for _, ov := range sourcePlugin.Spec.OptionValues {
+			if ov.Name == "source.value" {
+				sourceVal = string(ov.Value.Raw)
+			}
+		}
+		for _, ov := range consumerPlugin.Spec.OptionValues {
+			if ov.Name == "consumer.value" {
+				consumerVal = string(ov.Value.Raw)
+			}
+		}
+		Expect(sourceVal).To(Equal(consumerVal), "Source and consumer values should match")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should resolve valueFrom.ref with expression transformation", func() {
+		By("creating source PluginPreset with expression")
+		sourceExpressionStr := `"my-service.${global.greenhouse.clusterName}.example.com"`
+		sourcePluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-transform-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{
+					Name:  "myRequiredOption",
+					Value: test.MustReturnJSONFor("myValue"),
+				},
+				{
+					Name:       "service.hostname",
+					Expression: &sourceExpressionStr,
+				},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-transform-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(sourcePluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"cluster": clusterA,
+				},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin to be created")
+		sourcePluginName := types.NamespacedName{Name: "ref-transform-source-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, sourcePluginName, sourcePlugin)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer that transforms the referenced value")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-transform-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{
+					Name:  "myRequiredOption",
+					Value: test.MustReturnJSONFor("myValue"),
+				},
+				{
+					Name: "consumer.url",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-transform-source",
+							Expression: `"https://" + spec.plugin.optionValues.filter(v, v.name == "service.hostname")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-transform-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{
+					"cluster": clusterA,
+				},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has transformed value")
+		consumerPluginName := types.NamespacedName{Name: "ref-transform-consumer-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.url" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil(), "ValueFrom should be resolved")
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(
+						`"https://my-service.` + clusterA + `.example.com"`))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed(), "Consumer should have transformed reference value")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should reconcile consumer when referenced PluginPreset is created after consumer", func() {
+		By("creating consumer PluginPreset that references a not-yet-existing preset")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-consumer-watch",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.value",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "provider-watch",
+							Expression: `spec.plugin.optionValues.filter(o, o.name == "provider.output")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("consumer-watch", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin is NOT created while referenced preset doesn't exist")
+		consumerPluginName := types.NamespacedName{Name: "consumer-watch-" + clusterA, Namespace: test.TestNamespace}
+		Consistently(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}, "3s", "500ms").Should(Succeed(), "Plugin should not be created when referenced preset doesn't exist")
+
+		By("creating the referenced provider PluginPreset")
+		providerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-provider-watch",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "provider.output", Value: test.MustReturnJSONFor("resolved-value")},
+			},
+		}
+		providerPreset := test.NewPluginPreset("provider-watch", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(providerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, providerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin is now created with resolved value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.value" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil(), "ValueFrom should be resolved")
+					g.Expect(ov.Value).ToNot(BeNil(), "Value should be set")
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"resolved-value"`),
+						"Value should contain the provider's output")
+				}
+			}
+			g.Expect(found).To(BeTrue(), "consumer.value option should exist")
+		}, "3s", "500ms").Should(Succeed(), "Consumer should be reconciled after provider is created")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, providerPreset)
+	})
+
+	It("should reconcile consumer when referenced PluginPreset is updated", func() {
+		By("creating the provider PluginPreset")
+		providerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-provider-upd",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "provider.output", Value: test.MustReturnJSONFor("initial-value")},
+			},
+		}
+		providerPreset := test.NewPluginPreset("provider-upd", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(providerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, providerPreset)).To(Succeed())
+
+		By("creating consumer PluginPreset that references the provider")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-consumer-upd",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.value",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "provider-upd",
+							Expression: `spec.plugin.optionValues.filter(o, o.name == "provider.output")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("consumer-upd", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin is created with initial value")
+		consumerPluginName := types.NamespacedName{Name: "consumer-upd-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.value" {
+					found = true
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"initial-value"`))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}, "10s", "500ms").Should(Succeed(), "Consumer should resolve initial provider value")
+
+		By("updating the provider PluginPreset's output value")
+		Eventually(func(g Gomega) {
+			updatedProvider := &greenhousev1alpha1.PluginPreset{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "provider-upd", Namespace: test.TestNamespace}, updatedProvider)).To(Succeed())
+			updatedProvider.Spec.Plugin.OptionValues = []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "provider.output", Value: test.MustReturnJSONFor("updated-value")},
+			}
+			g.Expect(test.K8sClient.Update(test.Ctx, updatedProvider)).To(Succeed())
+		}, "5s", "500ms").Should(Succeed(), "Provider should be updated")
+
+		By("ensuring consumer Plugin picks up the updated value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.value" {
+					found = true
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"updated-value"`),
+						"Consumer should reflect the provider's updated value")
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}, "10s", "500ms").Should(Succeed(), "Consumer should be re-reconciled after provider update")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, providerPreset)
+	})
+
+	It("should resolve valueFrom.ref with selector pointing to multiple PluginPresets", func() {
+		By("creating two source PluginPresets with selector label")
+		sourceAExprStr := `"endpoint-a-${global.greenhouse.clusterName}"`
+		sourceAPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-sel-a",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.endpoint", Expression: &sourceAExprStr},
+			},
+		}
+
+		sourceAPreset := test.NewPluginPreset("sel-source-a", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPluginPresetLabel("e2e.greenhouse.sap/selector-test", "true"),
+			test.WithPresetPluginSpec(sourceAPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourceAPreset)).To(Succeed())
+
+		sourceBExprStr := `"endpoint-b-${global.greenhouse.clusterName}"`
+		sourceBPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-sel-b",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.endpoint", Expression: &sourceBExprStr},
+			},
+		}
+
+		sourceBPreset := test.NewPluginPreset("sel-source-b", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPluginPresetLabel("e2e.greenhouse.sap/selector-test", "true"),
+			test.WithPresetPluginSpec(sourceBPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourceBPreset)).To(Succeed())
+
+		By("waiting for source Plugins")
+		Eventually(func(g Gomega) {
+			pluginA := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "sel-source-a-" + clusterA, Namespace: test.TestNamespace}, pluginA)).To(Succeed())
+			pluginB := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "sel-source-b-" + clusterA, Namespace: test.TestNamespace}, pluginB)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer PluginPreset with selector reference")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-sel-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.endpoints",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind: greenhousev1alpha1.PluginPresetKind,
+							Selector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{
+									"e2e.greenhouse.sap/selector-test": "true",
+								},
+							},
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.endpoint")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("sel-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has collected values from both sources")
+		consumerPluginName := types.NamespacedName{Name: "sel-consumer-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.endpoints" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+
+					var endpoints []any
+					err := json.Unmarshal(ov.Value.Raw, &endpoints)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(endpoints).To(HaveLen(2))
+					g.Expect(endpoints).To(ContainElement("endpoint-a-" + clusterA))
+					g.Expect(endpoints).To(ContainElement("endpoint-b-" + clusterA))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed(), "Consumer should have collected values from both sources")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourceBPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourceAPreset)
+	})
+
+	It("should not create Plugin when selector matches no PluginPresets", func() {
+		By("creating consumer PluginPreset with selector that matches nothing")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-empty-sel",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.value",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind: greenhousev1alpha1.PluginPresetKind,
+							Selector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{
+									"non-existent-label": "true",
+								},
+							},
+							Expression: `spec.plugin.optionValues[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("sel-empty", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin is NOT created due to unresolved references")
+		consumerPluginName := types.NamespacedName{Name: "sel-empty-" + clusterA, Namespace: test.TestNamespace}
+		Consistently(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)
+			g.Expect(err).To(HaveOccurred())
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue())
+		}).Should(Succeed(), "Plugin should not be created when referenced presets don't exist")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+	})
+
+	It("should report error when referenced PluginPreset does not exist", func() {
+		By("creating consumer PluginPreset referencing non-existent source")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-missing-ref",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.value",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "non-existent-preset",
+							Expression: `spec.plugin.optionValues[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-missing", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring PluginPreset reports the error")
+		Eventually(func(g Gomega) {
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKeyFromObject(consumerPreset), consumerPreset)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			pluginFailedCondition := consumerPreset.Status.GetConditionByType(greenhousev1alpha1.PluginFailedCondition)
+			g.Expect(pluginFailedCondition).ToNot(BeNil())
+			g.Expect(pluginFailedCondition.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(pluginFailedCondition.Message).To(ContainSubstring("non-existent-preset"))
+		}).Should(Succeed(), "PluginPreset should report error for missing reference")
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+	})
+
+	It("should resolve valueFrom.ref with kind Plugin by selector in deterministic order", func() {
+		selectorLabel := "ref-order-group"
+		selectorValue := "deterministic-order-test"
+
+		pluginNames := []string{"b-order-plugin", "a-order-plugin", "c-order-plugin"}
+		plugins := make([]*greenhousev1alpha1.Plugin, 0, len(pluginNames))
+
+		for _, name := range pluginNames {
+			plugin := &greenhousev1alpha1.Plugin{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      name,
+					Namespace: test.TestNamespace,
+					Labels: map[string]string{
+						greenhouseapis.LabelKeyOwnedBy: testTeam.Name,
+						selectorLabel:                  selectorValue,
+					},
+				},
+				Spec: greenhousev1alpha1.PluginSpec{
+					PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+						Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+						Name: pluginPresetDefinitionName,
+					},
+					ClusterName:      clusterA,
+					ReleaseName:      name,
+					ReleaseNamespace: releaseNamespace,
+					OptionValues: []greenhousev1alpha1.PluginOptionValue{
+						{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+						{Name: "endpoint", Value: test.MustReturnJSONFor("https://" + name + ".example.com")},
+					},
+				},
+			}
+			Expect(test.K8sClient.Create(test.Ctx, plugin)).To(Succeed())
+			plugins = append(plugins, plugin)
+		}
+
+		By("creating consumer PluginPreset that references Plugins by selector")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-plugin-order",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "resolved.endpoints",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind: greenhousev1alpha1.PluginKind,
+							Selector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{selectorLabel: selectorValue},
+							},
+							Expression: `spec.optionValues.filter(v, v.name == "endpoint")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("ref-plugin-order", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring resolved values are in deterministic alphabetical order")
+		expectedPluginName := consumerPreset.Name + "-" + clusterA
+		Eventually(func(g Gomega) {
+			managedPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKey{
+				Namespace: test.TestNamespace,
+				Name:      expectedPluginName,
+			}, managedPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			var found bool
+			for _, ov := range managedPlugin.Spec.OptionValues {
+				if ov.Name == "resolved.endpoints" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil(), "ValueFrom should be resolved")
+					g.Expect(ov.Value).ToNot(BeNil())
+
+					var endpoints []any
+					err := json.Unmarshal(ov.Value.Raw, &endpoints)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(endpoints).To(HaveLen(3))
+
+					g.Expect(endpoints[0]).To(Equal("https://a-order-plugin.example.com"))
+					g.Expect(endpoints[1]).To(Equal("https://b-order-plugin.example.com"))
+					g.Expect(endpoints[2]).To(Equal("https://c-order-plugin.example.com"))
+				}
+			}
+			g.Expect(found).To(BeTrue(), "expected resolved.endpoints option value in managed Plugin")
+		}).Should(Succeed())
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		for _, plugin := range plugins {
+			test.EventuallyDeleted(test.Ctx, test.K8sClient, plugin)
+		}
+	})
+
+	It("should resolve valueFrom.ref with PluginPreset selector in deterministic order", func() {
+		selectorLabel := "ref-preset-order-group"
+		selectorValue := "preset-deterministic-order-test"
+
+		presetNames := []string{"c-order-preset", "a-order-preset", "b-order-preset"}
+		presets := make([]*greenhousev1alpha1.PluginPreset, 0, len(presetNames))
+
+		for _, name := range presetNames {
+			presetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      name,
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{Name: "source.endpoint", Value: test.MustReturnJSONFor("https://" + name + ".example.com")},
+				},
+			}
+			preset := test.NewPluginPreset(name, test.TestNamespace,
+				test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+				test.WithPluginPresetLabel(selectorLabel, selectorValue),
+				test.WithPresetPluginSpec(presetSpec),
+				test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+					MatchLabels: map[string]string{"cluster": clusterA},
+				}))
+			Expect(test.K8sClient.Create(test.Ctx, preset)).To(Succeed())
+			presets = append(presets, preset)
+		}
+
+		By("waiting for source Plugins to be created")
+		for _, name := range presetNames {
+			Eventually(func(g Gomega) {
+				plugin := &greenhousev1alpha1.Plugin{}
+				g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{
+					Name: name + "-" + clusterA, Namespace: test.TestNamespace,
+				}, plugin)).To(Succeed())
+			}).Should(Succeed())
+		}
+
+		By("creating consumer PluginPreset with selector reference")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-preset-order",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.endpoints",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind: greenhousev1alpha1.PluginPresetKind,
+							Selector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{selectorLabel: selectorValue},
+							},
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.endpoint")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("sel-order-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring resolved values are in deterministic alphabetical order")
+		consumerPluginName := types.NamespacedName{Name: "sel-order-consumer-" + clusterA, Namespace: test.TestNamespace}
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, consumerPluginName, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.endpoints" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+
+					var endpoints []any
+					err := json.Unmarshal(ov.Value.Raw, &endpoints)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(endpoints).To(HaveLen(3))
+
+					g.Expect(endpoints[0]).To(Equal("https://a-order-preset.example.com"))
+					g.Expect(endpoints[1]).To(Equal("https://b-order-preset.example.com"))
+					g.Expect(endpoints[2]).To(Equal("https://c-order-preset.example.com"))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed(), "Consumer should have collected values in deterministic order")
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		for _, preset := range presets {
+			test.EventuallyDeleted(test.Ctx, test.K8sClient, preset)
+		}
+	})
+
+	It("should enqueue presets that reference the changed Plugin by name", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		By("creating a Plugin that will be referenced")
+		referencedPlugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "watched-plugin",
+				Namespace: test.TestNamespace,
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "watched-plugin",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://my-service.example.com")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, referencedPlugin)).To(Succeed())
+
+		By("creating a PluginPreset that references the Plugin by name")
+		consumerPreset := test.NewPluginPreset("plugin-watcher-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "plugin-watcher-consumer",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{
+						Name: "resolved.endpoint",
+						ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+							Ref: &greenhousev1alpha1.ExternalValueSource{
+								Kind:       greenhousev1alpha1.PluginKind,
+								Name:       "watched-plugin",
+								Expression: `spec.optionValues.filter(v, v.name == "endpoint")[0].value`,
+							},
+						},
+					},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("creating an unrelated PluginPreset")
+		unrelatedPreset := test.NewPluginPreset("plugin-watcher-unrelated", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "plugin-watcher-unrelated",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, unrelatedPreset)).To(Succeed())
+
+		By("verifying only the consumer preset is enqueued")
+		requests := reconciler.enqueueReferencingPluginPresetsForPlugin(test.Ctx, referencedPlugin)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Name).To(Equal("plugin-watcher-consumer"))
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, unrelatedPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, referencedPlugin)
+	})
+
+	It("should enqueue presets that reference the changed Plugin by selector", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		By("creating a Plugin with labels")
+		referencedPlugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "watched-sel-plugin",
+				Namespace: test.TestNamespace,
+				Labels: map[string]string{
+					greenhouseapis.LabelKeyOwnedBy: testTeam.Name,
+					"plugin-group":                 "my-plugins",
+				},
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "watched-sel-plugin",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://my-service.example.com")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, referencedPlugin)).To(Succeed())
+
+		By("creating a PluginPreset that references Plugins by selector")
+		consumerPreset := test.NewPluginPreset("plugin-sel-watcher-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "plugin-sel-watcher-consumer",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{
+						Name: "resolved.endpoints",
+						ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+							Ref: &greenhousev1alpha1.ExternalValueSource{
+								Kind: greenhousev1alpha1.PluginKind,
+								Selector: &metav1.LabelSelector{
+									MatchLabels: map[string]string{"plugin-group": "my-plugins"},
+								},
+								Expression: `spec.optionValues.filter(v, v.name == "endpoint")[0].value`,
+							},
+						},
+					},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("creating an unrelated PluginPreset")
+		unrelatedPreset := test.NewPluginPreset("plugin-sel-watcher-unrelated", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "plugin-sel-watcher-unrelated",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, unrelatedPreset)).To(Succeed())
+
+		By("verifying only the selector consumer is enqueued")
+		requests := reconciler.enqueueReferencingPluginPresetsForPlugin(test.Ctx, referencedPlugin)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Name).To(Equal("plugin-sel-watcher-consumer"))
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, unrelatedPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, referencedPlugin)
+	})
+
+	It("should not enqueue for Plugin changes when IntegrationEnabled is false", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: false,
+		}
+		plugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "disabled-plugin",
+				Namespace: test.TestNamespace,
+			},
+		}
+		requests := reconciler.enqueueReferencingPluginPresetsForPlugin(test.Ctx, plugin)
+		Expect(requests).To(BeNil())
+	})
+
+	It("should return empty when no presets reference the changed Plugin", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		plugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "unreferenced-plugin",
+				Namespace: test.TestNamespace,
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "unreferenced-plugin",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, plugin)).To(Succeed())
+
+		requests := reconciler.enqueueReferencingPluginPresetsForPlugin(test.Ctx, plugin)
+		Expect(requests).To(BeEmpty())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, plugin)
+	})
+
+	It("should resolve valueFrom.ref with kind Plugin by name", func() {
+		referencedPlugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "referenced-plugin",
+				Namespace: test.TestNamespace,
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://my-service.example.com")},
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, referencedPlugin)).To(Succeed())
+
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-plugin-ref",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "resolved.endpoint",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       "Plugin",
+							Name:       "referenced-plugin",
+							Expression: `spec.optionValues.filter(v, v.name == "endpoint")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("ref-plugin-kind", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring the managed Plugin gets the resolved value from the referenced Plugin")
+		Eventually(func(g Gomega) {
+			managedPluginName := "ref-plugin-kind-" + clusterA
+			managedPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKey{
+				Namespace: test.TestNamespace,
+				Name:      managedPluginName,
+			}, managedPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			var foundResolved bool
+			for _, ov := range managedPlugin.Spec.OptionValues {
+				if ov.Name == "resolved.endpoint" {
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal(`"https://my-service.example.com"`))
+					foundResolved = true
+					break
+				}
+			}
+			g.Expect(foundResolved).To(BeTrue(), "expected resolved.endpoint option value in managed Plugin")
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, referencedPlugin)
+	})
+
+	It("should resolve valueFrom.ref with kind Plugin by selector", func() {
+		selectorLabel := "ref-selector-group"
+		selectorValue := "plugin-unit-test"
+
+		sourcePlugin1 := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ref-sel-plugin-1",
+				Namespace: test.TestNamespace,
+				Labels: map[string]string{
+					greenhouseapis.LabelKeyOwnedBy: testTeam.Name,
+					selectorLabel:                  selectorValue,
+				},
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "ref-sel-plugin-1",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://service-1.example.com")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, sourcePlugin1)).To(Succeed())
+
+		sourcePlugin2 := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ref-sel-plugin-2",
+				Namespace: test.TestNamespace,
+				Labels: map[string]string{
+					greenhouseapis.LabelKeyOwnedBy: testTeam.Name,
+					selectorLabel:                  selectorValue,
+				},
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "ref-sel-plugin-2",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://service-2.example.com")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, sourcePlugin2)).To(Succeed())
+
+		By("creating consumer PluginPreset that references Plugins by selector")
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-plugin-sel-ref",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "resolved.endpoints",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind: greenhousev1alpha1.PluginKind,
+							Selector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{selectorLabel: selectorValue},
+							},
+							Expression: `spec.optionValues.filter(v, v.name == "endpoint")[0].value`,
+						},
+					},
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("ref-plugin-by-selector", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring the managed Plugin gets resolved values from both source Plugins")
+		expectedPluginName := consumerPreset.Name + "-" + clusterA
+		Eventually(func(g Gomega) {
+			managedPlugin := &greenhousev1alpha1.Plugin{}
+			err := test.K8sClient.Get(test.Ctx, client.ObjectKey{
+				Namespace: test.TestNamespace,
+				Name:      expectedPluginName,
+			}, managedPlugin)
+			g.Expect(err).ToNot(HaveOccurred())
+
+			var found bool
+			for _, ov := range managedPlugin.Spec.OptionValues {
+				if ov.Name == "resolved.endpoints" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil(), "ValueFrom should be resolved")
+					g.Expect(ov.Value).ToNot(BeNil())
+					rawValue := string(ov.Value.Raw)
+					g.Expect(rawValue).To(ContainSubstring("https://service-1.example.com"))
+					g.Expect(rawValue).To(ContainSubstring("https://service-2.example.com"))
+				}
+			}
+			g.Expect(found).To(BeTrue(), "expected resolved.endpoints option value in managed Plugin")
+		}).Should(Succeed())
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePlugin1)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePlugin2)
+	})
+
+	It("should resolve valueFrom.ref returning integer value", func() {
+		By("creating source PluginPreset with integer value")
+		sourcePluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-int-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.replicas", Value: test.MustReturnJSONFor(3)},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-int-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(sourcePluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin")
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-int-source-" + clusterA, Namespace: test.TestNamespace}, sourcePlugin)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer that references integer value")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-int-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.replicas",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-int-source",
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.replicas")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-int-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has integer value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-int-consumer-" + clusterA, Namespace: test.TestNamespace}, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.replicas" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal("3"))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should only enqueue presets that reference the changed preset by name", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		By("creating source PluginPreset")
+		sourcePreset := test.NewPluginPreset("enqueue-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-source",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{Name: "source.output", Value: test.MustReturnJSONFor("value")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("creating consumer that references source by name")
+		consumerPreset := test.NewPluginPreset("enqueue-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-consumer",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{
+						Name: "consumer.value",
+						ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+							Ref: &greenhousev1alpha1.ExternalValueSource{
+								Kind:       greenhousev1alpha1.PluginPresetKind,
+								Name:       "enqueue-source",
+								Expression: `spec.plugin.optionValues[0].value`,
+							},
+						},
+					},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("creating unrelated preset with no references")
+		unrelatedPreset := test.NewPluginPreset("enqueue-unrelated", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-unrelated",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, unrelatedPreset)).To(Succeed())
+
+		By("verifying only the consumer is enqueued")
+		requests := reconciler.enqueueReferencingPluginPresets(test.Ctx, sourcePreset)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Name).To(Equal("enqueue-consumer"))
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, unrelatedPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should only enqueue presets that reference the changed preset by selector", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		By("creating source PluginPreset with a label")
+		sourcePreset := test.NewPluginPreset("enqueue-sel-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPluginPresetLabel("source-group", "my-sources"),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-sel-source",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("creating consumer that references source by selector")
+		consumerPreset := test.NewPluginPreset("enqueue-sel-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-sel-consumer",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+					{
+						Name: "consumer.value",
+						ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+							Ref: &greenhousev1alpha1.ExternalValueSource{
+								Kind: greenhousev1alpha1.PluginPresetKind,
+								Selector: &metav1.LabelSelector{
+									MatchLabels: map[string]string{"source-group": "my-sources"},
+								},
+								Expression: `spec.plugin.optionValues[0].value`,
+							},
+						},
+					},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("creating unrelated preset")
+		unrelatedPreset := test.NewPluginPreset("enqueue-sel-unrelated", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-sel-unrelated",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, unrelatedPreset)).To(Succeed())
+
+		By("verifying only the selector consumer is enqueued")
+		requests := reconciler.enqueueReferencingPluginPresets(test.Ctx, sourcePreset)
+		Expect(requests).To(HaveLen(1))
+		Expect(requests[0].Name).To(Equal("enqueue-sel-consumer"))
+
+		By("cleaning up")
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, unrelatedPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should not enqueue when IntegrationEnabled is false", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: false,
+		}
+		sourcePreset := &greenhousev1alpha1.PluginPreset{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "disabled-source",
+				Namespace: test.TestNamespace,
+			},
+		}
+		requests := reconciler.enqueueReferencingPluginPresets(test.Ctx, sourcePreset)
+		Expect(requests).To(BeNil())
+	})
+
+	It("should return empty when no presets reference the changed one", func() {
+		reconciler := &PluginPresetReconciler{
+			Client:             test.K8sClient,
+			IntegrationEnabled: true,
+		}
+
+		sourcePreset := test.NewPluginPreset("enqueue-no-refs-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(greenhousev1alpha1.PluginPresetPluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ReleaseName:      "enqueue-no-refs-source",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				},
+			}),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		requests := reconciler.enqueueReferencingPluginPresets(test.Ctx, sourcePreset)
+		Expect(requests).To(BeEmpty())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should resolve valueFrom.ref returning boolean value", func() {
+		By("creating source PluginPreset with boolean value")
+		sourcePluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-bool-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.enabled", Value: test.MustReturnJSONFor(true)},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-bool-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(sourcePluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin")
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-bool-source-" + clusterA, Namespace: test.TestNamespace}, sourcePlugin)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer that references boolean value")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-bool-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.enabled",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-bool-source",
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.enabled")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-bool-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has boolean value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-bool-consumer-" + clusterA, Namespace: test.TestNamespace}, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.enabled" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+					g.Expect(string(ov.Value.Raw)).To(Equal("true"))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should resolve valueFrom.ref returning object/map value", func() {
+		By("creating source PluginPreset with map value")
+		sourcePluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-map-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.labels", Value: test.MustReturnJSONFor(map[string]string{
+					"app":  "myapp",
+					"team": "platform",
+				})},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-map-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(sourcePluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin")
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-map-source-" + clusterA, Namespace: test.TestNamespace}, sourcePlugin)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer that references map value")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-map-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.labels",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-map-source",
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.labels")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-map-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has map value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-map-consumer-" + clusterA, Namespace: test.TestNamespace}, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.labels" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+
+					var labels map[string]any
+					err := json.Unmarshal(ov.Value.Raw, &labels)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(labels["app"]).To(Equal("myapp"))
+					g.Expect(labels["team"]).To(Equal("platform"))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should resolve valueFrom.ref returning array value", func() {
+		By("creating source PluginPreset with array value")
+		sourcePluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-arr-src",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{Name: "source.hosts", Value: test.MustReturnJSONFor([]string{"host-a.example.com", "host-b.example.com"})},
+			},
+		}
+
+		sourcePreset := test.NewPluginPreset("ref-arr-source", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(sourcePluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, sourcePreset)).To(Succeed())
+
+		By("waiting for source Plugin")
+		Eventually(func(g Gomega) {
+			sourcePlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-arr-source-" + clusterA, Namespace: test.TestNamespace}, sourcePlugin)).To(Succeed())
+		}).Should(Succeed())
+
+		By("creating consumer that references array value")
+		consumerPluginPresetSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-arr-consumer",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name: "consumer.hosts",
+					ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+						Ref: &greenhousev1alpha1.ExternalValueSource{
+							Kind:       greenhousev1alpha1.PluginPresetKind,
+							Name:       "ref-arr-source",
+							Expression: `spec.plugin.optionValues.filter(v, v.name == "source.hosts")[0].value`,
+						},
+					},
+				},
+			},
+		}
+
+		consumerPreset := test.NewPluginPreset("ref-arr-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerPluginPresetSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring consumer Plugin has array value")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-arr-consumer-" + clusterA, Namespace: test.TestNamespace}, consumerPlugin)).To(Succeed())
+
+			var found bool
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name == "consumer.hosts" {
+					found = true
+					g.Expect(ov.ValueFrom).To(BeNil())
+					g.Expect(ov.Value).ToNot(BeNil())
+
+					var hosts []any
+					err := json.Unmarshal(ov.Value.Raw, &hosts)
+					g.Expect(err).ToNot(HaveOccurred())
+					g.Expect(hosts).To(HaveLen(2))
+					g.Expect(hosts).To(ContainElement("host-a.example.com"))
+					g.Expect(hosts).To(ContainElement("host-b.example.com"))
+				}
+			}
+			g.Expect(found).To(BeTrue())
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePreset)
+	})
+
+	It("should merge an option's own value with the result of valueFrom.ref", func() {
+		By("creating a source Plugin holding one store address")
+		sourcePlugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "merge-source-plugin",
+				Namespace: test.TestNamespace,
+				Labels: map[string]string{
+					greenhouseapis.LabelKeyOwnedBy: testTeam.Name,
+					"ref-merge-group":              "true",
+				},
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+					Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+					Name: pluginPresetDefinitionName,
+				},
+				ClusterName:      clusterA,
+				ReleaseName:      "merge-source-plugin",
+				ReleaseNamespace: releaseNamespace,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "myRequiredOption", Value: test.MustReturnJSONFor("someValue")},
+					{Name: "store", Value: test.MustReturnJSONFor("region-a:10901")},
+				},
+			},
+		}
+		Expect(test.K8sClient.Create(test.Ctx, sourcePlugin)).To(Succeed())
+
+		By("creating a consumer PluginPreset setting a value and an expression next to the reference")
+		storeRef := &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+			Ref: &greenhousev1alpha1.ExternalValueSource{
+				Kind:       greenhousev1alpha1.PluginKind,
+				Selector:   &metav1.LabelSelector{MatchLabels: map[string]string{"ref-merge-group": "true"}},
+				Expression: `spec.optionValues.filter(v, v.name == "store")[0].value`,
+			},
+		}
+		localStoreExpression := "local-${global.greenhouse.clusterName}"
+		consumerSpec := greenhousev1alpha1.PluginPresetPluginSpec{
+			PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+				Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+				Name: pluginPresetDefinitionName,
+			},
+			ReleaseName:      releaseName + "-merge",
+			ReleaseNamespace: releaseNamespace,
+			OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "myRequiredOption", Value: test.MustReturnJSONFor("myValue")},
+				{
+					Name:      "query.stores",
+					Value:     test.MustReturnJSONFor([]string{"sidecar:10901", "region-a:10901"}),
+					ValueFrom: storeRef.DeepCopy(),
+				},
+				{
+					Name:       "query.localStores",
+					Expression: &localStoreExpression,
+					ValueFrom:  storeRef.DeepCopy(),
+				},
+			},
+		}
+		consumerPreset := test.NewPluginPreset("ref-merge-consumer", test.TestNamespace,
+			test.WithPluginPresetLabel(greenhouseapis.LabelKeyOwnedBy, testTeam.Name),
+			test.WithPresetPluginSpec(consumerSpec),
+			test.WithPluginPresetClusterSelector(metav1.LabelSelector{
+				MatchLabels: map[string]string{"cluster": clusterA},
+			}))
+		Expect(test.K8sClient.Create(test.Ctx, consumerPreset)).To(Succeed())
+
+		By("ensuring the option's own value comes first, the resolved one after it and the repeated store only once")
+		Eventually(func(g Gomega) {
+			consumerPlugin := &greenhousev1alpha1.Plugin{}
+			g.Expect(test.K8sClient.Get(test.Ctx, types.NamespacedName{Name: "ref-merge-consumer-" + clusterA, Namespace: test.TestNamespace}, consumerPlugin)).To(Succeed())
+
+			merged := make(map[string][]any)
+			for _, ov := range consumerPlugin.Spec.OptionValues {
+				if ov.Name != "query.stores" && ov.Name != "query.localStores" {
+					continue
+				}
+				g.Expect(ov.Value).ToNot(BeNil())
+
+				var stores []any
+				g.Expect(json.Unmarshal(ov.Value.Raw, &stores)).To(Succeed())
+				merged[ov.Name] = stores
+			}
+			g.Expect(merged).To(HaveKeyWithValue("query.stores", []any{"sidecar:10901", "region-a:10901"}))
+			g.Expect(merged).To(HaveKeyWithValue("query.localStores", []any{"local-" + clusterA, "region-a:10901"}))
+		}).Should(Succeed())
+
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, consumerPreset)
+		test.EventuallyDeleted(test.Ctx, test.K8sClient, sourcePlugin)
+	})
 })
 
 var _ = Describe("applyOverridesToPreset", func() {
+	expressionStr := `"generated-${global.greenhouse.clusterName}"`
+	overrideExpressionStr := `"overridden-${global.greenhouse.clusterName}"`
+
 	DescribeTable("test cases",
 		func(preset *greenhousev1alpha1.PluginPreset, clusterName string, expectedOptionValues []greenhousev1alpha1.PluginPresetPluginOptionValue) {
 			result := applyOverridesToPreset(preset, clusterName)
@@ -1388,6 +3357,54 @@ var _ = Describe("applyOverridesToPreset", func() {
 				{Name: "option-1", Value: test.MustReturnJSONFor("added")},
 			},
 		),
+		Entry("with overrides replacing an expression-based option value",
+			&greenhousev1alpha1.PluginPreset{
+				Spec: greenhousev1alpha1.PluginPresetSpec{
+					Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+						OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Expression: &expressionStr},
+							{Name: "option-2", Value: test.MustReturnJSONFor("unchanged")},
+						},
+					},
+					ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+						{
+							ClusterName: clusterA,
+							Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+								{Name: "option-1", Value: test.MustReturnJSONFor("static-override")},
+							},
+						},
+					},
+				},
+			},
+			clusterA,
+			[]greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "option-1", Value: test.MustReturnJSONFor("static-override")},
+				{Name: "option-2", Value: test.MustReturnJSONFor("unchanged")},
+			},
+		),
+		Entry("with overrides replacing a static value with an expression",
+			&greenhousev1alpha1.PluginPreset{
+				Spec: greenhousev1alpha1.PluginPresetSpec{
+					Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+						OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Value: test.MustReturnJSONFor("static-default")},
+						},
+					},
+					ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+						{
+							ClusterName: clusterA,
+							Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+								{Name: "option-1", Expression: &overrideExpressionStr},
+							},
+						},
+					},
+				},
+			},
+			clusterA,
+			[]greenhousev1alpha1.PluginPresetPluginOptionValue{
+				{Name: "option-1", Expression: &overrideExpressionStr},
+			},
+		),
 	)
 
 	It("should not mutate the original preset", func() {
@@ -1421,6 +3438,171 @@ var _ = Describe("applyOverridesToPreset", func() {
 	})
 })
 
+var _ = Describe("resolveReferencedPresetValues", func() {
+	var reconciler *PluginPresetReconciler
+
+	BeforeEach(func() {
+		reconciler = &PluginPresetReconciler{
+			Client: test.K8sClient,
+		}
+	})
+
+	It("should apply overrides when ExpressionEvaluationEnabled is false", func() {
+		reconciler.ExpressionEvaluationEnabled = false
+
+		refPreset := &greenhousev1alpha1.PluginPreset{
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "option-1", Value: test.MustReturnJSONFor("default-value")},
+						{Name: "option-2", Value: test.MustReturnJSONFor("unchanged")},
+					},
+				},
+				ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+					{
+						ClusterName: clusterA,
+						Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Value: test.MustReturnJSONFor("overridden-value")},
+						},
+					},
+				},
+			},
+		}
+
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: clusterA,
+			},
+		}
+
+		result, err := reconciler.resolveReferencedPresetValues(test.Ctx, refPreset, cluster)
+		Expect(err).ToNot(HaveOccurred())
+		optionValues := result.Spec.Plugin.OptionValues
+		Expect(optionValues).To(HaveLen(2))
+		Expect(optionValues[0].Name).To(Equal("option-1"))
+		Expect(string(optionValues[0].Value.Raw)).To(Equal(`"overridden-value"`),
+			"override should be applied even when ExpressionEvaluationEnabled is false")
+		Expect(optionValues[1].Name).To(Equal("option-2"))
+		Expect(string(optionValues[1].Value.Raw)).To(Equal(`"unchanged"`))
+	})
+
+	It("should apply overrides when ExpressionEvaluationEnabled is true", func() {
+		reconciler.ExpressionEvaluationEnabled = true
+
+		refPreset := &greenhousev1alpha1.PluginPreset{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "ref-preset",
+				Namespace: test.TestNamespace,
+			},
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					PluginDefinitionRef: greenhousev1alpha1.PluginDefinitionReference{
+						Kind: greenhousev1alpha1.ClusterPluginDefinitionKind,
+						Name: pluginPresetDefinitionName,
+					},
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "option-1", Value: test.MustReturnJSONFor("default-value")},
+						{Name: "option-2", Value: test.MustReturnJSONFor("unchanged")},
+					},
+				},
+				ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+					{
+						ClusterName: clusterA,
+						Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Value: test.MustReturnJSONFor("overridden-value")},
+						},
+					},
+				},
+			},
+		}
+
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: clusterA,
+			},
+		}
+
+		result, err := reconciler.resolveReferencedPresetValues(test.Ctx, refPreset, cluster)
+		Expect(err).ToNot(HaveOccurred())
+		optionValues := result.Spec.Plugin.OptionValues
+		Expect(optionValues).To(HaveLen(2))
+		Expect(optionValues[0].Name).To(Equal("option-1"))
+		Expect(string(optionValues[0].Value.Raw)).To(Equal(`"overridden-value"`),
+			"override should be applied when ExpressionEvaluationEnabled is true")
+		Expect(optionValues[1].Name).To(Equal("option-2"))
+		Expect(string(optionValues[1].Value.Raw)).To(Equal(`"unchanged"`))
+	})
+
+	It("should not apply overrides for a different cluster", func() {
+		reconciler.ExpressionEvaluationEnabled = false
+
+		refPreset := &greenhousev1alpha1.PluginPreset{
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "option-1", Value: test.MustReturnJSONFor("default-value")},
+					},
+				},
+				ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+					{
+						ClusterName: clusterB,
+						Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Value: test.MustReturnJSONFor("overridden-value")},
+						},
+					},
+				},
+			},
+		}
+
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: clusterA,
+			},
+		}
+
+		result, err := reconciler.resolveReferencedPresetValues(test.Ctx, refPreset, cluster)
+		Expect(err).ToNot(HaveOccurred())
+		optionValues := result.Spec.Plugin.OptionValues
+		Expect(optionValues).To(HaveLen(1))
+		Expect(optionValues[0].Name).To(Equal("option-1"))
+		Expect(string(optionValues[0].Value.Raw)).To(Equal(`"default-value"`),
+			"override for different cluster should not be applied")
+	})
+
+	It("should not mutate the original preset", func() {
+		reconciler.ExpressionEvaluationEnabled = false
+
+		refPreset := &greenhousev1alpha1.PluginPreset{
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "option-1", Value: test.MustReturnJSONFor("original")},
+					},
+				},
+				ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+					{
+						ClusterName: clusterA,
+						Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "option-1", Value: test.MustReturnJSONFor("overridden")},
+						},
+					},
+				},
+			},
+		}
+
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: clusterA,
+			},
+		}
+
+		_, err := reconciler.resolveReferencedPresetValues(test.Ctx, refPreset, cluster)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(string(refPreset.Spec.Plugin.OptionValues[0].Value.Raw)).To(Equal(`"original"`),
+			"original preset should not be mutated")
+	})
+})
+
 var _ = Describe("getReleaseName", func() {
 	It("returns plugin.Spec.ReleaseName if set", func() {
 		plugin := &greenhousev1alpha1.Plugin{Spec: greenhousev1alpha1.PluginSpec{ReleaseName: "explicit-release"}}
@@ -1442,6 +3624,236 @@ var _ = Describe("getReleaseName", func() {
 		plugin := &greenhousev1alpha1.Plugin{Spec: greenhousev1alpha1.PluginSpec{ReleaseName: ""}}
 		preset := &greenhousev1alpha1.PluginPreset{Spec: greenhousev1alpha1.PluginPresetSpec{Plugin: greenhousev1alpha1.PluginPresetPluginSpec{ReleaseName: "preset-release"}}}
 		Expect(getReleaseName(plugin, preset)).To(Equal("preset-release"))
+	})
+})
+
+// evaluateRefExpression takes the two steps the resolver takes for every object a reference matched.
+func evaluateRefExpression(expression string, obj client.Object) (any, error) {
+	program, err := compileRefExpression(expression)
+	if err != nil {
+		return nil, err
+	}
+	return evaluateRef(program, obj)
+}
+
+var _ = Describe("evaluateRef", func() {
+	It("exposes a Plugin as the API server stores it, status included", func() {
+		plugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:          "source-plugin",
+				Namespace:     test.TestNamespace,
+				Labels:        map[string]string{"region": "eu-de-1"},
+				ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "greenhouse"}},
+				Annotations: map[string]string{
+					corev1.LastAppliedConfigAnnotation: `{"spec":{"optionValues":[{"name":"token","valueFrom":{"secret":{"name":"some-secret","key":"token"}}}]}}`,
+					"greenhouse.sap/owner":             "observability",
+				},
+			},
+			Spec: greenhousev1alpha1.PluginSpec{
+				ClusterName: clusterA,
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "endpoint", Value: test.MustReturnJSONFor("https://source.example.com")},
+					{Name: "token", ValueFrom: &greenhousev1alpha1.PluginValueFromSource{
+						Secret: &greenhousev1alpha1.SecretKeyReference{Name: "some-secret", Key: "token"},
+					}},
+				},
+			},
+			Status: greenhousev1alpha1.PluginStatus{
+				ExposedServices: map[string]greenhousev1alpha1.Service{
+					"https://thanos.eu-de-1.example.com": {Name: "thanos", Namespace: releaseNamespace, Port: 10901},
+				},
+			},
+		}
+
+		region, err := evaluateRefExpression(`metadata.labels["region"]`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(region).To(Equal("eu-de-1"))
+
+		hasManagedFields, err := evaluateRefExpression(`has(metadata.managedFields)`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(hasManagedFields).To(BeFalse(), "managed fields are noise for an expression")
+
+		exposed, err := evaluateRefExpression(`status.exposedServices.map(url, url)`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(exposed).To(ConsistOf("https://thanos.eu-de-1.example.com"))
+
+		clusterName, err := evaluateRefExpression(`spec.clusterName`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(clusterName).To(Equal(clusterA))
+
+		hasValueFrom, err := evaluateRefExpression(
+			`spec.optionValues.exists(v, has(v.valueFrom))`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(hasValueFrom).To(BeFalse(), "an expression reads plain values, not where they come from")
+
+		annotations, err := evaluateRefExpression(`metadata.annotations`, plugin)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(annotations).To(HaveKey("greenhouse.sap/owner"))
+		Expect(annotations).ToNot(HaveKey(corev1.LastAppliedConfigAnnotation),
+			"the last applied configuration holds the valueFrom that was just stripped")
+	})
+
+	It("sorts a list built from a status map into a stable order", func() {
+		plugin := &greenhousev1alpha1.Plugin{
+			ObjectMeta: metav1.ObjectMeta{Name: "source-plugin", Namespace: test.TestNamespace},
+			Status: greenhousev1alpha1.PluginStatus{
+				ExposedServices: map[string]greenhousev1alpha1.Service{
+					"https://b.example.com": {Name: "b", Port: 1},
+					"https://d.example.com": {Name: "d", Port: 2},
+					"https://a.example.com": {Name: "a", Port: 3},
+					"https://c.example.com": {Name: "c", Port: 4},
+				},
+			},
+		}
+		sorted := []any{"https://a.example.com", "https://b.example.com", "https://c.example.com", "https://d.example.com"}
+
+		// A map has no order, so the same expression can come back in a different order on every
+		// evaluation. A resolved value that keeps changing is written to the Plugin every time.
+		program, err := compileRefExpression(`${status.exposedServices.map(url, url).sort()}`)
+		Expect(err).ToNot(HaveOccurred())
+		for range 20 {
+			Expect(evaluateRef(program, plugin)).To(Equal(sorted))
+		}
+	})
+
+	It("exposes a PluginPreset's option values under spec.plugin", func() {
+		preset := &greenhousev1alpha1.PluginPreset{
+			ObjectMeta: metav1.ObjectMeta{Name: "source-preset", Namespace: test.TestNamespace},
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "endpoint", Value: test.MustReturnJSONFor("https://source.example.com")},
+					},
+				},
+				ClusterOptionOverrides: []greenhousev1alpha1.ClusterOptionOverride{
+					{
+						ClusterName: clusterA,
+						Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+							{Name: "endpoint", Value: test.MustReturnJSONFor("https://cluster-a.example.com")},
+							{Name: "token", ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+								Secret: &greenhousev1alpha1.SecretKeyReference{Name: "some-secret", Key: "token"},
+							}},
+						},
+					},
+				},
+				ClusterSelector: metav1.LabelSelector{MatchLabels: map[string]string{"cluster": clusterA}},
+			},
+		}
+
+		endpoint, err := evaluateRefExpression(`spec.plugin.optionValues.filter(v, v.name == "endpoint")[0].value`, preset)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(endpoint).To(Equal("https://source.example.com"))
+
+		selector, err := evaluateRefExpression(`spec.clusterSelector.matchLabels["cluster"]`, preset)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(selector).To(Equal(clusterA))
+
+		override, err := evaluateRefExpression(
+			`spec.clusterOptionOverrides.filter(o, o.clusterName == "`+clusterA+`")[0].overrides.filter(v, v.name == "endpoint")[0].value`, preset)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(override).To(Equal("https://cluster-a.example.com"))
+
+		hasValueFrom, err := evaluateRefExpression(
+			`spec.clusterOptionOverrides.exists(o, o.overrides.exists(v, has(v.valueFrom)))`, preset)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(hasValueFrom).To(BeFalse(), "an override hides where its value comes from too")
+	})
+})
+
+var _ = Describe("compileRefExpression", func() {
+	It("rejects an expression holding more than one ${...}", func() {
+		_, err := compileRefExpression(`${metadata.name} + "=" + ${spec.clusterName}`)
+		Expect(err).To(MatchError(ContainSubstring("more than one ${...}")))
+	})
+})
+
+var _ = DescribeTable("mergeSelfOptionValue", func(selfValue *apiextensionsv1.JSON, expected []any) {
+	merged, err := mergeSelfOptionValue(selfValue, []any{"region-a:10901"})
+	Expect(err).ToNot(HaveOccurred())
+	Expect(merged).To(Equal(expected))
+},
+	Entry("puts the value the option sets itself in front", test.MustReturnJSONFor([]string{"sidecar:10901"}), []any{"sidecar:10901", "region-a:10901"}),
+	Entry("keeps the resolved value when the option sets none", nil, []any{"region-a:10901"}),
+	Entry("turns a single value into the first entry", test.MustReturnJSONFor("sidecar:10901"), []any{"sidecar:10901", "region-a:10901"}),
+	Entry("keeps a map as a single entry", test.MustReturnJSONFor(map[string]string{"host": "sidecar"}), []any{map[string]any{"host": "sidecar"}, "region-a:10901"}),
+)
+
+var _ = DescribeTable("dropDuplicates", func(value, expected any) {
+	Expect(dropDuplicates(value)).To(Equal(expected))
+},
+	Entry("keeps the first of the entries a list holds more than once",
+		[]any{"sidecar:10901", "region-a:10901", "sidecar:10901"}, []any{"sidecar:10901", "region-a:10901"}),
+	Entry("compares entries as JSON",
+		[]any{float64(10901), int64(10901), map[string]any{"host": "sidecar"}, map[string]any{"host": "sidecar"}},
+		[]any{float64(10901), map[string]any{"host": "sidecar"}}),
+	Entry("leaves a value that is not a list alone", "sidecar:10901", "sidecar:10901"),
+)
+
+var _ = Describe("reference matching", func() {
+	overrideRefTo := func(kind, name string) []greenhousev1alpha1.ClusterOptionOverride {
+		return []greenhousev1alpha1.ClusterOptionOverride{{
+			ClusterName: clusterA,
+			Overrides: []greenhousev1alpha1.PluginPresetPluginOptionValue{{
+				Name: "endpoint",
+				ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+					Ref: &greenhousev1alpha1.ExternalValueSource{Kind: kind, Name: name, Expression: "spec"},
+				},
+			}},
+		}}
+	}
+
+	It("finds a Plugin reference declared only in a cluster override", func() {
+		consumer := &greenhousev1alpha1.PluginPreset{Spec: greenhousev1alpha1.PluginPresetSpec{
+			ClusterOptionOverrides: overrideRefTo(greenhousev1alpha1.PluginKind, "source"),
+		}}
+		source := &greenhousev1alpha1.Plugin{ObjectMeta: metav1.ObjectMeta{Name: "source"}}
+		Expect(presetReferencesPlugin(consumer, source)).To(BeTrue())
+	})
+
+	It("finds a PluginPreset reference declared only in a cluster override", func() {
+		consumer := &greenhousev1alpha1.PluginPreset{Spec: greenhousev1alpha1.PluginPresetSpec{
+			ClusterOptionOverrides: overrideRefTo(greenhousev1alpha1.PluginPresetKind, "source"),
+		}}
+		source := &greenhousev1alpha1.PluginPreset{ObjectMeta: metav1.ObjectMeta{Name: "source"}}
+		Expect(presetReferences(consumer, source)).To(BeTrue())
+	})
+})
+
+var _ = Describe("withMissingValueHint", func() {
+	It("names the options holding no plain value", func() {
+		plugin := &greenhousev1alpha1.Plugin{
+			Spec: greenhousev1alpha1.PluginSpec{
+				OptionValues: []greenhousev1alpha1.PluginOptionValue{
+					{Name: "plain", Value: test.MustReturnJSONFor("value")},
+					{Name: "token", ValueFrom: &greenhousev1alpha1.PluginValueFromSource{
+						Secret: &greenhousev1alpha1.SecretKeyReference{Name: "some-secret", Key: "token"},
+					}},
+				},
+			},
+		}
+		err := withMissingValueHint(errors.New("no such key: value"), plugin)
+		Expect(err).To(MatchError(ContainSubstring("options with no plain value to read: token")))
+	})
+
+	It("reads a PluginPreset's options through spec.plugin", func() {
+		preset := &greenhousev1alpha1.PluginPreset{
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{Name: "token", ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+							Secret: &greenhousev1alpha1.SecretKeyReference{Name: "some-secret", Key: "token"},
+						}},
+					},
+				},
+			},
+		}
+		err := withMissingValueHint(errors.New("no such key: value"), preset)
+		Expect(err).To(MatchError(ContainSubstring("options with no plain value to read: token")))
+	})
+
+	It("leaves the error alone when every option holds a value", func() {
+		original := errors.New("no such key: value")
+		Expect(withMissingValueHint(original, &greenhousev1alpha1.Plugin{})).To(Equal(original))
 	})
 })
 

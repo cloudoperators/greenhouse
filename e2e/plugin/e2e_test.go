@@ -25,7 +25,9 @@ import (
 )
 
 const (
-	remoteClusterName = "remote-plugin-cluster"
+	remoteClusterName           = "remote-plugin-cluster"
+	remoteOIDCClusterName       = "remote-plugin-oidc-cluster"
+	remoteWorkerlessClusterName = "remote-plugin-workerless-cluster"
 )
 
 var (
@@ -61,7 +63,15 @@ var _ = BeforeSuite(func() {
 })
 
 var _ = AfterSuite(func() {
+	pluginPresetList := &greenhousev1alpha1.PluginPresetList{}
+	Expect(adminClient.List(ctx, pluginPresetList, client.InNamespace(env.TestNamespace))).To(Succeed())
+	for i := range pluginPresetList.Items {
+		test.EventuallyDeleted(ctx, adminClient, &pluginPresetList.Items[i])
+	}
 	shared.OffBoardRemoteCluster(ctx, adminClient, remoteClient, testStartTime, remoteClusterName, env.TestNamespace)
+	shared.OffBoardRemoteCluster(ctx, adminClient, remoteClient, testStartTime, remoteOIDCClusterName, env.TestNamespace)
+	shared.OffBoardRemoteCluster(ctx, adminClient, remoteClient, testStartTime, remoteWorkerlessClusterName, env.TestNamespace)
+	shared.VerifyRemoteRBACDeleted(ctx, remoteClient, env.TestNamespace)
 	test.EventuallyDeleted(ctx, adminClient, team)
 	env.GenerateGreenhouseControllerLogs(ctx, testStartTime)
 	env.GenerateFluxControllerLogs(ctx, "helm-controller", testStartTime)
@@ -89,6 +99,14 @@ var _ = Describe("Plugin E2E", Ordered, func() {
 
 	It("should reconcile the UI-only plugin with flux", func() {
 		scenarios.FluxControllerUIOnlyPlugin(ctx, adminClient, env, remoteClusterName)
+	})
+
+	It("should deploy a plugin created before its plugin definition", func() {
+		scenarios.FluxControllerPluginBeforePluginDefinition(ctx, adminClient, env, remoteClusterName)
+	})
+
+	It("should keep a plugin deployed when its plugin definition is deleted", func() {
+		scenarios.FluxControllerPluginDefinitionDeletedBeforePlugin(ctx, adminClient, env, remoteClusterName)
 	})
 
 	It("should deploy plugin with dependency via flux", func() {
@@ -123,7 +141,20 @@ var _ = Describe("Plugin E2E", Ordered, func() {
 		})
 	})
 
+	It("should reach an OIDC-onboarded cluster via the flux access ConfigMap", func() {
+		scenarios.FluxObjectLevelWorkloadIdentity(ctx, adminClient, remoteClient, env, remoteOIDCClusterName, team.Name)
+	})
+
 	It("should retain the helm release when Cluster annotated with DeletionPolicy set to `Retain` is deleted", func() {
 		scenarios.FluxControllerClusterDeletePolicyRetain(ctx, adminClient, env, remoteClusterName, team.Name)
+	})
+
+	It("should block plugin deployment when cluster is workerless", func() {
+		By("onboarding a workerless cluster")
+		shared.OnboardWorkerlessCluster(ctx, adminClient, env.RemoteKubeConfigBytes, remoteWorkerlessClusterName, env.TestNamespace, team.Name)
+		By("waiting for the workerless cluster to be ready")
+		shared.ClusterIsReady(ctx, adminClient, remoteWorkerlessClusterName, env.TestNamespace)
+		By("verifying plugin is blocked on workerless cluster")
+		scenarios.WorkerlessClusterBlocksPlugin(ctx, adminClient, env, remoteWorkerlessClusterName, team.Name)
 	})
 })
