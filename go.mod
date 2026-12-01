@@ -51,7 +51,7 @@ require (
 	github.com/jeremywohl/flatten/v2 v2.0.0-20211013061545-07e4a09fb8e4
 	github.com/labstack/echo/v4 v4.16.1
 	github.com/oklog/run v1.2.0
-	github.com/onsi/ginkgo/v2 v2.32.1
+	github.com/onsi/ginkgo/v2 v2.32.2
 	github.com/onsi/gomega v1.44.0
 	github.com/open-policy-agent/cert-controller v0.16.1-0.20261119230412-3a6ad96b46b5
 	github.com/pkg/errors v0.9.1
