@@ -29,7 +29,7 @@ replace (
 )
 
 require (
-	cel.dev/cel-go v0.32.0
+	cel.dev/cel-go v0.33.4
 	github.com/Masterminds/sprig/v3 v3.3.0
 	github.com/cenkalti/backoff/v7 v7.0.3
 	github.com/cloudoperators/greenhouse/api v0.0.0-00010101000000-000000000000
