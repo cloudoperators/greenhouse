@@ -1,6 +1,6 @@
 module github.com/cloudoperators/greenhouse
 
-go 1.26.0
+go 1.27.0
 
 replace (
 	github.com/cloudoperators/greenhouse/api => ./api //nolint:gomoddirectives
