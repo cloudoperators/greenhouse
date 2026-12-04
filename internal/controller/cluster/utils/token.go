@@ -106,7 +106,7 @@ func shouldSkipTokenRenewal(ctx context.Context, restClientGetter *clientutil.Re
 	}
 
 	// Try to parse JWT token to get actual expiry.
-	jwt, err := jose.ParseSigned(remoteRestConfig.BearerToken, getAllSignatureAlgorithms())
+	jwt, err := jose.ParseSignedCompact(remoteRestConfig.BearerToken, getAllSignatureAlgorithms())
 	if err == nil && jwt != nil {
 		jwtPayload := jwt.UnsafePayloadWithoutVerification()
 		var tokenInfo claims

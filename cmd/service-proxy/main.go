@@ -4,16 +4,14 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"flag"
 	"net/http"
 	"os"
-	"time"
 
 	"github.com/common-nighthawk/go-figure"
-	"github.com/labstack/echo/v4"
-	"github.com/labstack/echo/v4/middleware"
+	"github.com/labstack/echo/v5"
+	"github.com/labstack/echo/v5/middleware"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap/zapcore"
@@ -66,21 +64,17 @@ func main() {
 	}
 
 	e := echo.New()
-	e.HideBanner = true
-	e.HidePort = true
 	e.Use(middleware.Recover())
 
 	registry := prometheus.NewRegistry()
 	pm.RegisterRoutes(e, registry)
 
 	metrics := echo.New()
-	metrics.HideBanner = true
-	metrics.HidePort = true
 	metrics.GET("/metrics", echo.WrapHandler(promhttp.HandlerFor(registry, promhttp.HandlerOpts{})))
-	metrics.GET("/healthz", func(c echo.Context) error {
+	metrics.GET("/healthz", func(c *echo.Context) error {
 		return c.String(http.StatusOK, "ok")
 	})
-	metrics.GET("/readyz", func(c echo.Context) error {
+	metrics.GET("/readyz", func(c *echo.Context) error {
 		if !pm.Ready() {
 			return c.String(http.StatusServiceUnavailable, "informers not synced yet")
 		}
@@ -88,25 +82,23 @@ func main() {
 	})
 
 	go func() {
-		if err := metrics.Start(metricsAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		metricsSC := echo.StartConfig{
+			Address:    metricsAddr,
+			HideBanner: true,
+			HidePort:   true,
+		}
+		if err := metricsSC.Start(ctx, metrics); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			logger.Error(err, "metrics server exited unclean")
 			os.Exit(1)
 		}
 	}()
 
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := e.Shutdown(shutdownCtx); err != nil {
-			logger.Error(err, "failed to shutdown server")
-		}
-		if err := metrics.Shutdown(shutdownCtx); err != nil {
-			logger.Error(err, "failed to shutdown metrics server")
-		}
-	}()
-
-	if err := e.Start(listenAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	sc := echo.StartConfig{
+		Address:    listenAddr,
+		HideBanner: true,
+		HidePort:   true,
+	}
+	if err := sc.Start(ctx, e); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		logger.Error(err, "exited unclean")
 		os.Exit(1)
 	}
