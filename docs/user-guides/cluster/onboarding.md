@@ -3,7 +3,7 @@ title: "Cluster onboarding"
 linkTitle: "Onboarding"
 weight: 1
 description: >
-  Onboard an existing Kubernetes cluster to Greenhouse.
+  Onboarding an existing Kubernetes cluster to Greenhouse.
 ---
 
 ## Content Overview
@@ -13,15 +13,15 @@ description: >
 - [After onboarding](#after-onboarding)
 - [Troubleshooting](#troubleshooting)
 
-This guides describes how to onboard an existing Kubernetes cluster to your Greenhouse organization.  
-If you don't have an organization yet please reach out to the Greenhouse administrators.
+This guide describes how to onboard an existing Kubernetes cluster to your Greenhouse organization.
+If you don't have an organization yet, please reach out to the Greenhouse administrators.
 
 While all members of an organization can see existing clusters, their management requires `org-admin` or
 `cluster-admin` privileges. See [RBAC within the Organization namespace](./../../../reference/components/organization/#role-based-access-control-within-the-organization-namespace) for details.
 
-```
-:information_source: The UI is currently in development. For now this guide describes the onboarding workflow via command line.
-```
+{{< hint info >}}
+The UI is currently in development. For now this guide describes the onboarding workflow via command line.
+{{< /hint >}}
 
 ### Preparation
 
@@ -32,7 +32,7 @@ Onboarding a `Cluster` to Greenhouse will require you to authenticate to two dif
 - `greenhouse`: The cluster your Greenhouse installation is running on. You need `organization-admin` or `cluster-admin` privileges.
 - `bootstrap`: The cluster you want to onboard. You need `system:masters` privileges.
 
-For consistency, we will refer to those two clusters by their names from now on.
+For consistency, we will refer to these two clusters by their names from now on.
 
 You need to have the `kubeconfig` files for both the `greenhouse` and the `bootstrap` cluster at hand. The `kubeconfig` file for the `greenhouse` cluster can be downloaded via the Greenhouse dashboard:
 
@@ -48,10 +48,11 @@ The location of the `kubeconfig` file to the `greenhouse` cluster is passed via 
 greenhousectl cluster bootstrap --kubeconfig=<path/to/bootstrap-kubeconfig-file> --greenhouse-kubeconfig <path/to/greenhouse-kubeconfig-file> --org <greenhouse-organization-name> --cluster-name <name>
 ```
 
-Since Greenhouse generates URLs which contain the cluster name, we highly recommend to choose a **short** cluster name.
-In particular for <span style="color:red">Gardener Clusters</span> setting a short name is mandatory, because Gardener has very long cluster names, e.g. `garden-greenhouse--monitoring-external`.
+Since Greenhouse generates URLs which contain the cluster name, we highly recommend choosing a **short** cluster name.
 
-A typical output when you run the command looks like
+> **Warning:** For Gardener Clusters, setting a short name is mandatory — Gardener generates very long cluster names such as `garden-greenhouse--monitoring-external`.
+
+A typical output of the above command looks like:
 
 ```commandline
 2024-02-01T09:34:55.522+0100	INFO	setup	Loaded kubeconfig	{"context": "default", "host": "https://api.greenhouse.tld"}
@@ -94,7 +95,7 @@ metadata:
   uid: 0db6e464-ec36-459e-8a05-4ad668b57f42
 spec:
   accessMode: direct
-  maxTokenValidity: 72h
+  maxTokenValidity: 72
 status:
   bearerTokenExpirationTimestamp: "2024-02-09T06:28:57Z"
   kubernetesVersion: v1.27.8
@@ -106,7 +107,7 @@ status:
 ```
 
 When the `status.kubernetesVersion` field shows the correct version of the Kubernetes cluster, the cluster was successfully bootstrapped in Greenhouse.
-Then `status.conditions` will contain a `Condition` with `type=Ready` and `status="true""`
+Then `status.conditions` will contain a `Condition` with `type=Ready` and `status="True"`.
 
 In the remote cluster, a new namespace is created and contains some resources managed by Greenhouse.
 The namespace has the same name as your organization in Greenhouse.
@@ -114,4 +115,4 @@ The namespace has the same name as your organization in Greenhouse.
 ## Troubleshooting
 
 If bootstrapping fails, you can inspect the `Cluster.statusConditions` for more details. The `type=KubeConfigValid` condition may contain hints in the `message` field. Additional insights can be found in the `type=PermissionsVerified` and `type=ManagedResourcesDeployed` conditions, which indicate whether `ServiceAccount` has valid permissions and whether required resources were successfully deployed. These conditions are also visible in the UI on the `Cluster` details view.
-Reruning the onboarding command with an updated `kubeConfig` file will fix these issues.
+Rerunning the onboarding command with an updated `kubeconfig` file will fix these issues.

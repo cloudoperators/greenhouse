@@ -17,7 +17,9 @@ This guide describes how to offboard an existing Kubernetes cluster in your Gree
 While all members of an organization can see existing clusters, their management requires `org-admin` or
 `cluster-admin` privileges. See [RBAC within the Organization namespace](./../../../reference/components/organization/#role-based-access-control-within-the-organization-namespace) for details.
 
-> **Note:** The UI is currently in development. For now this guide describes the offboarding workflow via command line.
+{{< hint info >}}
+The UI is currently in development. For now this guide describes the offboarding workflow via command line.
+{{< /hint >}}
 
 ### Prerequisites
 
