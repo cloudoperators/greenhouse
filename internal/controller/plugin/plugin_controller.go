@@ -370,6 +370,39 @@ func getExposedIngressesForPluginFromHelmRelease(restClientGetter genericcliopti
 	return exposedServices, nil
 }
 
+func getExposedGatewayRoutesForPluginFromHelmRelease(restClientGetter genericclioptions.RESTClientGetter, helmRelease *release.Release) (map[string]greenhousev1alpha1.Service, error) {
+	httpRouteList, err := helm.ObjectMapFromRelease(restClientGetter, helmRelease, &helm.ManifestObjectFilter{
+		APIVersion: "gateway.networking.k8s.io/v1",
+		Kind:       "HTTPRoute",
+		Annotations: map[string]string{
+			greenhouseapis.AnnotationKeyExpose: "true",
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	var exposedServices = make(map[string]greenhousev1alpha1.Service, 0)
+	for _, httpRoute := range httpRouteList {
+		fullURL, err := getURLForExposedGatewayRoutes(httpRoute.Object)
+		if err != nil {
+			return nil, err
+		}
+
+		namespace := httpRoute.Namespace
+		if namespace == "" {
+			namespace = helmRelease.Namespace
+		}
+
+		exposedServices[fullURL] = greenhousev1alpha1.Service{
+			Namespace: namespace,
+			Name:      httpRoute.Name,
+			Type:      greenhousev1alpha1.ServiceTypeHttpRoute,
+		}
+	}
+	return exposedServices, nil
+}
+
 // getAllExposedServicesForPlugin aggregates all exposed services and ingresses for a plugin from its Helm release.
 // This function combines two types of exposures into a unified map for Plugin.status.exposedServices:
 //
@@ -401,6 +434,13 @@ func getAllExposedServicesForPlugin(restClientGetter genericclioptions.RESTClien
 		errorMessages = append(errorMessages, "ingresses: "+err.Error())
 	} else {
 		maps.Copy(exposedServices, ingressList)
+	}
+
+	routesList, err := getExposedGatewayRoutesForPluginFromHelmRelease(restClientGetter, helmRelease)
+	if err != nil {
+		errorMessages = append(errorMessages, "HTTPRoutes: "+err.Error())
+	} else {
+		maps.Copy(exposedServices, routesList)
 	}
 
 	if len(errorMessages) > 0 {

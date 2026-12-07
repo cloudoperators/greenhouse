@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/cli-runtime/pkg/genericclioptions"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	gatewayv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	greenhouseapis "github.com/cloudoperators/greenhouse/api"
 	greenhousemetav1alpha1 "github.com/cloudoperators/greenhouse/api/meta/v1alpha1"
@@ -206,6 +207,37 @@ func getURLForExposedIngress(o runtime.Object) (url string, err error) {
 	}
 
 	return fmt.Sprintf("%s://%s", protocol, host), nil
+}
+
+func getURLForExposedGatewayRoutes(o runtime.Object) (url string, err error) {
+	route, err := convertRuntimeObject[gatewayv1.HTTPRoute](o)
+	if err != nil {
+		return "", err
+	}
+
+	if len(route.Spec.Hostnames) == 0 {
+		return "", errors.New("HTTPRoute has no hostnames")
+	}
+
+	var host string
+	if specificHost := route.Annotations[greenhouseapis.AnnotationKeyExposedIngressHost]; specificHost != "" {
+		for _, name := range route.Spec.Hostnames {
+			if string(name) == specificHost {
+				host = string(name)
+				break
+			}
+		}
+		if host == "" {
+			return "", fmt.Errorf("specified host %q not found in HTTPRoute hostnames", specificHost)
+		}
+	} else {
+		if route.Spec.Hostnames[0] == "" {
+			return "", errors.New("first HTTPRoute hostname is empty")
+		}
+		host = string(route.Spec.Hostnames[0])
+	}
+
+	return fmt.Sprintf("https://%s", host), nil
 }
 
 func convertRuntimeObject[T any](o any) (*T, error) {

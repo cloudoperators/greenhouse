@@ -246,6 +246,8 @@ const (
 	ServiceTypeService ServiceType = "service"
 	// ServiceTypeIngress indicates the service is exposed via ingress.
 	ServiceTypeIngress ServiceType = "ingress"
+	// ServiceTypeHttpRoute indicates the service is exposed via HTTPRoute.
+	ServiceTypeHttpRoute ServiceType = "httproute"
 )
 
 // Service references a Kubernetes service of a Plugin.
