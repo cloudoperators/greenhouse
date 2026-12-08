@@ -211,6 +211,34 @@ components:
             The idea is to use kubeconfig data locally with minimum effort (with local tools or plain kubectl):
             kubectl get cluster-kubeconfig $NAME -o yaml | yq -y .spec.kubeconfig
           properties:
+            additionalAuthInfos:
+              items:
+                description: |-
+                  AdditionalAuthInfo describes an alternative OIDC identity for the same cluster.
+                  Consumers (e.g. cloudctl, kubectl-registry-shim) generate one extra kubeconfig entry per item:
+                    - cluster/context name: <cluster-name><NameSuffix>
+                    - server and CA: same as the primary entry
+                    - OIDC config: from AuthProvider
+                properties:
+                  authProvider:
+                    description: AuthProvider holds the alternative OIDC configuration.
+                    properties:
+                      config:
+                        additionalProperties:
+                          type: string
+                        type: object
+                      name:
+                        type: string
+                    required:
+                      - name
+                    type: object
+                  nameSuffix:
+                    description: NameSuffix is appended to the cluster name to form the entry key (e.g. "-new-tenant").
+                    type: string
+                required:
+                  - nameSuffix
+                type: object
+              type: array
             configOverrides:
               description: |-
                 ClusterKubeconfigOverrides allows per-cluster overrides of the generated kubeconfig by name-matching
@@ -1326,7 +1354,7 @@ components:
                               type: object
                               x-kubernetes-validations:
                                 - message: exactly one of the fields in [name selector] must be set
-                                  rule: '[has(self.name),has(self.selector)].filter(x,x==true).size() == 1'
+                                  rule: (has(self.name)?1:0)+(has(self.selector)?1:0) == 1
                             secret:
                               description: Secret references the v1.Secret containing the value that needs to be extracted
                               properties:
@@ -1540,7 +1568,7 @@ components:
                             type: object
                             x-kubernetes-validations:
                               - message: exactly one of the fields in [name selector] must be set
-                                rule: '[has(self.name),has(self.selector)].filter(x,x==true).size() == 1'
+                                rule: (has(self.name)?1:0)+(has(self.selector)?1:0) == 1
                           secret:
                             description: Secret references the v1.Secret containing the value that needs to be extracted
                             properties:
@@ -2257,7 +2285,7 @@ components:
               properties:
                 clusterRoleSelectors:
                   description: |-
-                    ClusterRoleSelectors holds a list of selectors which will be used to find ClusterRoles and create the rules.
+                    clusterRoleSelectors holds a list of selectors which will be used to find ClusterRoles and create the rules.
                     If any of the selectors match, then the ClusterRole's permissions will be added
                   items:
                     description: |-
@@ -2325,7 +2353,7 @@ components:
                 properties:
                   apiGroups:
                     description: |-
-                      APIGroups is the name of the APIGroup that contains the resources.  If multiple API groups are specified, any action requested against one of
+                      apiGroups is the name of the APIGroup that contains the resources.  If multiple API groups are specified, any action requested against one of
                       the enumerated resources in any API group will be allowed. "" represents the core API group and "*" represents all API groups.
                     items:
                       type: string
@@ -2333,7 +2361,7 @@ components:
                     x-kubernetes-list-type: atomic
                   nonResourceURLs:
                     description: |-
-                      NonResourceURLs is a set of partial urls that a user should have access to.  *s are allowed, but only as the full, final step in the path
+                      nonResourceURLs is a set of partial urls that a user should have access to.  *s are allowed, but only as the full, final step in the path
                       Since non-resource URLs are not namespaced, this field is only applicable for ClusterRoles referenced from a ClusterRoleBinding.
                       Rules can either apply to API resources (such as "pods" or "secrets") or non-resource URL paths (such as "/api"),  but not both.
                     items:
@@ -2341,19 +2369,19 @@ components:
                     type: array
                     x-kubernetes-list-type: atomic
                   resourceNames:
-                    description: ResourceNames is an optional white list of names that the rule applies to.  An empty set means that everything is allowed.
+                    description: resourceNames is an optional white list of names that the rule applies to.  An empty set means that everything is allowed.
                     items:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
                   resources:
-                    description: Resources is a list of resources this rule applies to. '*' represents all resources.
+                    description: resources is a list of resources this rule applies to. '*' represents all resources.
                     items:
                       type: string
                     type: array
                     x-kubernetes-list-type: atomic
                   verbs:
-                    description: Verbs is a list of Verbs that apply to ALL the ResourceKinds contained in this rule. '*' represents all verbs.
+                    description: verbs is a list of Verbs that apply to ALL the ResourceKinds contained in this rule. '*' represents all verbs.
                     items:
                       type: string
                     type: array
