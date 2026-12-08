@@ -345,12 +345,12 @@ spec:
 |--------|-------------|--------|
 | `PluginPreset` | `name` | One value, resolved for the cluster of the generated Plugin |
 | `PluginPreset` | `selector` | A list with one entry per matching PluginPreset, each resolved for that cluster |
-| `Plugin` | `name` | One value, the same on every cluster |
-| `Plugin` | `selector` | A list with one entry per matching Plugin, the same on every cluster |
+| `Plugin` | `name` | One value, the same on every cluster unless the expression reads `global` |
+| `Plugin` | `selector` | A list with one entry per matching Plugin, the same on every cluster unless the expression reads `global` |
 
 Resolved for a cluster means that the `clusterOptionOverrides` and expressions of the referenced PluginPreset are applied for that cluster before the reference expression runs. This does not check that the referenced PluginPreset deploys to that cluster, and it only sees the options set in the PluginPreset, not the defaults of its PluginDefinition. A reference to a Plugin does see these defaults, as the Plugin stores them in `spec.optionValues`. They are not rendered, a default like `{{ $.Release.Name }}` is returned as that string.
 
-`ref.name` and `ref.selector` are taken as they are, `${global.greenhouse.clusterName}` is not resolved in them. To read a different Plugin on each cluster, set the reference per cluster in `clusterOptionOverrides`:
+`ref.name` and `ref.selector` are taken as they are, `${global.greenhouse.clusterName}` is not resolved in them. To read a different Plugin on each cluster, filter in the expression with [`global`](#what-an-expression-can-read), or set the reference per cluster in `clusterOptionOverrides`:
 
 ```yaml
 spec:
@@ -388,6 +388,22 @@ valueFrom:
 A status change does not bump a Plugin's generation, so the PluginPreset controller watches the status of every Plugin and re-resolves the consumers referencing it. The same does not hold for a reference to a PluginPreset, which re-resolves on a change to the referenced spec, not its status.
 
 An expression reads plain values only. An option that takes its value from a secret or from another reference comes through without its `valueFrom`, so neither its value nor the name of the secret behind it is readable. The `kubectl.kubernetes.io/last-applied-configuration` annotation is dropped for the same reason, it holds a copy of the spec the object was applied with.
+
+The expression can also read `global`, with the same values a plain expression gets for the cluster of the generated Plugin, see [Available Variables](#available-variables). One reference then works for every cluster, where it would otherwise need one entry per cluster in `clusterOptionOverrides`. This one collects only the Plugins on clusters whose name ends with the region of the consumer's cluster:
+
+```yaml
+valueFrom:
+  ref:
+    kind: Plugin
+    selector:
+      matchLabels:
+        greenhouse.sap/pluginpreset: thanos-regional
+    expression: |
+      ${spec.clusterName.endsWith(global.greenhouse.metadata.region) ? [spec.optionValues.filter(v, v.name == "thanos.query.ingress.grpc.hosts")[0].value[0].host + ":443"] : []}
+# Requires label metadata.greenhouse.sap/region on the consumer's cluster
+```
+
+A Plugin that does not match gives an empty list and adds nothing to the result. If no Plugin matches, the reference gives an empty list. Unlike a selector that matches nothing, this does not fail the resolution, so the generated Plugin is rolled out without any values from the reference instead of keeping its last ones.
 
 ### Setting a value next to a reference
 
