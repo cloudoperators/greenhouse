@@ -18,11 +18,11 @@ configuration.
 If you don't have a [Greenhouse Organization](https://cloudoperators.github.io/greenhouse/docs/user-guides/organization/creation/) yet, please reach out to the Greenhouse administrators.
 
 While all members of an Organization can see existing Clusters, their management requires `org-admin` or
-`cluster-admin` privileges. See [RBAC with the Organization namespace](./../../../reference/components/organization/#role-based-access-control-within-the-organization-namespace) for details.
+`cluster-admin` privileges. See [RBAC within the Organization namespace](./../../../reference/components/organization/#role-based-access-control-within-the-organization-namespace) for details.
 
-```md
-:information_source: The UI is currently in development. For now this guide describes the onboarding workflow via command line.
-```
+{{< hint info >}}
+The UI is currently in development. For now this guide describes the onboarding workflow via command line.
+{{< /hint >}}
 
 ### OIDC Overview
 
@@ -46,7 +46,7 @@ A remote cluster can add the `Greenhouse` cluster's _Service Account Issuer_ as 
 OIDC issuer in its _Structured Authentication Configuration_. This allows the `Greenhouse` cluster to authenticate
 against said remote cluster, using an in-cluster service account token.
 
-The **OIDC Remote Cluster Connectivity** is illustrated below -
+The **OIDC Remote Cluster Connectivity** is illustrated below:
 
 
 ```mermaid
@@ -129,12 +129,12 @@ The subject kind `User` name must follow the pattern of
 
 `<prefix>` is the prefix used in the `Structured Authentication Configuration` file for the `username` claim mapping.
 
-```NOTE
+{{< hint info >}}
 For convenience purposes, the `prefix` is set to `greenhouse:` in the example `Structured Authentication Configuration`
 but it can be any string identifier of your choice.
 
 If you use '-' in prefix, for example, `identifier-` then the subject name should be `identifier-system:serviceaccount:<your-organization-namespace>:<cluster-name>`.
-```
+{{< /hint >}}
 
 ### Onboard
 
@@ -167,7 +167,7 @@ The `certificate-authority-data` can be extracted from the ConfigMap `kube-root-
 If the certificate is extracted from `kube-root-ca.crt` then it should be base64 encoded twice before adding it to the
 secret.
 
-example:
+Example:
 
 ```shell
 $ kubectl get configmap kube-root-ca.crt -n kube-system -o jsonpath='{.data.ca\.crt}' | base64 | base64
@@ -188,7 +188,7 @@ If the bootstrapping failed, you can find details about why it failed in the `Cl
 More precisely, there will be conditions of `type=KubeConfigValid`, `type=PermissionsVerified`, `type=ManagedResourcesDeployed`, and `type=Ready`, each of which may provide helpful context in the message field. 
 These conditions are also displayed in the UI on the Cluster details view.
 
-If there is any error message regarding RBAC then check the `ClusterRoleBinding` and ensure the subject name is correct
+If there is any error message regarding RBAC then check the `ClusterRoleBinding` and ensure the subject name is correct.
 
 If there is any authentication error then you might see a message similar to
 `the server has asked for the client to provide credentials`,
