@@ -400,6 +400,10 @@ flux: kustomize
 license:
 	docker run --rm -v $(shell pwd):/github/workspace $(IMG_LICENSE_EYE) -c .github/licenserc.yaml header fix
 
+.PHONY: license-check
+license-check:
+	$(CONTAINER_TOOL) run --rm -v $(shell pwd):/github/workspace $(IMG_LICENSE_EYE) -c .github/licenserc.yaml header check
+
 .PHONY: zot
 zot:
 	# kubectl create namespace flux-system --dry-run=client -o yaml | kubectl apply -f -
