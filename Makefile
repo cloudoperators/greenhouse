@@ -36,6 +36,7 @@ ifneq ($(filter arm%,$(UNAME_P)),)
 endif
 
 CLI ?= $(LOCALBIN)/greenhousectl
+CONTAINER_TOOL ?= docker
 
 .PHONY: all
 all: build
@@ -165,11 +166,11 @@ run: manifests generate fmt vet ## Run a controller from your host.
 
 .PHONY: docker-build
 docker-build:
-	docker build --platform ${PLATFORM} -t ${IMG} .
+	$(CONTAINER_TOOL) build --platform ${PLATFORM} -t ${IMG} .
 
 .PHONY: docker-push
 docker-push: ## Push docker image with the manager.
-	docker push ${IMG}
+	$(CONTAINER_TOOL) push ${IMG}
 
 ##@ Deployment
 
@@ -385,7 +386,7 @@ list-scenarios:
 
 mockery:
 	# will look into .mockery.yaml for configuration
-	docker run -v $(shell pwd):/src -w /src vektra/mockery:3
+	$(CONTAINER_TOOL) run -v $(shell pwd):/src -w /src vektra/mockery:3
 
 .PHONY: cert-manager
 cert-manager: kustomize
@@ -398,7 +399,7 @@ flux: kustomize
 
 .PHONY: license
 license:
-	docker run --rm -v $(shell pwd):/github/workspace $(IMG_LICENSE_EYE) -c .github/licenserc.yaml header fix
+	$(CONTAINER_TOOL) run --rm -v $(shell pwd):/github/workspace $(IMG_LICENSE_EYE) -c .github/licenserc.yaml header fix
 
 .PHONY: license-check
 license-check:
