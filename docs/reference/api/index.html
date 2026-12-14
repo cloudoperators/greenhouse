@@ -16,6 +16,55 @@ description: Technical reference documentation for Greenhouse API resources
 <h2 id="greenhouse.sap/v1alpha1">greenhouse.sap/v1alpha1</h2>
 Resource Types:
 <ul class="simple"></ul>
+<h3 id="greenhouse.sap/v1alpha1.AdditionalAuthInfo">AdditionalAuthInfo
+</h3>
+<p>
+(<em>Appears on:</em>
+<a href="#greenhouse.sap/v1alpha1.ClusterKubeconfigSpec">ClusterKubeconfigSpec</a>)
+</p>
+<p>AdditionalAuthInfo describes an alternative OIDC identity for the same cluster.
+Consumers (e.g. cloudctl, kubectl-registry-shim) generate one extra kubeconfig entry per item:
+- cluster/context name: <cluster-name><NameSuffix>
+- server and CA: same as the primary entry
+- OIDC config: from AuthProvider</p>
+<div class="md-typeset__scrollwrap">
+<div class="md-typeset__table">
+<table>
+<thead>
+<tr>
+<th>Field</th>
+<th>Description</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>
+<code>nameSuffix</code><br>
+<em>
+string
+</em>
+</td>
+<td>
+<p>NameSuffix is appended to the cluster name to form the entry key (e.g. &ldquo;-new-tenant&rdquo;).</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>authProvider</code><br>
+<em>
+<a href="https://pkg.go.dev/k8s.io/client-go/tools/clientcmd/api#AuthProviderConfig">
+k8s.io/client-go/tools/clientcmd/api.AuthProviderConfig
+</a>
+</em>
+</td>
+<td>
+<p>AuthProvider holds the alternative OIDC configuration.</p>
+</td>
+</tr>
+</tbody>
+</table>
+</div>
+</div>
 <h3 id="greenhouse.sap/v1alpha1.AuthInfoOverride">AuthInfoOverride
 </h3>
 <p>
@@ -721,6 +770,18 @@ ClusterKubeconfigOverrides
 <td>
 </td>
 </tr>
+<tr>
+<td>
+<code>additionalAuthInfos</code><br>
+<em>
+<a href="#greenhouse.sap/v1alpha1.AdditionalAuthInfo">
+[]AdditionalAuthInfo
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
 </table>
 </td>
 </tr>
@@ -1219,6 +1280,18 @@ ClusterKubeconfigData
 <em>
 <a href="#greenhouse.sap/v1alpha1.ClusterKubeconfigOverrides">
 ClusterKubeconfigOverrides
+</a>
+</em>
+</td>
+<td>
+</td>
+</tr>
+<tr>
+<td>
+<code>additionalAuthInfos</code><br>
+<em>
+<a href="#greenhouse.sap/v1alpha1.AdditionalAuthInfo">
+[]AdditionalAuthInfo
 </a>
 </em>
 </td>

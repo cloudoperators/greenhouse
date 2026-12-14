@@ -167,6 +167,9 @@ linters:
       disable:
         - fieldalignment
       enable-all: true
+    modernize:
+      disable:
+        - embedlit
     nolintlint:
       require-specific: true
     perfsprint:

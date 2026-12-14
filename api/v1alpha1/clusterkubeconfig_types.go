@@ -15,8 +15,21 @@ import (
 // The idea is to use kubeconfig data locally with minimum effort (with local tools or plain kubectl):
 // kubectl get cluster-kubeconfig $NAME -o yaml | yq -y .spec.kubeconfig
 type ClusterKubeconfigSpec struct {
-	Kubeconfig      ClusterKubeconfigData       `json:"kubeconfig,omitempty"`
-	ConfigOverrides *ClusterKubeconfigOverrides `json:"configOverrides,omitempty"`
+	Kubeconfig          ClusterKubeconfigData         `json:"kubeconfig,omitempty"`
+	ConfigOverrides     *ClusterKubeconfigOverrides   `json:"configOverrides,omitempty"`
+	AdditionalAuthInfos []AdditionalAuthInfo          `json:"additionalAuthInfos,omitempty"`
+}
+
+// AdditionalAuthInfo describes an alternative OIDC identity for the same cluster.
+// Consumers (e.g. cloudctl, kubectl-registry-shim) generate one extra kubeconfig entry per item:
+//   - cluster/context name: <cluster-name><NameSuffix>
+//   - server and CA: same as the primary entry
+//   - OIDC config: from AuthProvider
+type AdditionalAuthInfo struct {
+	// NameSuffix is appended to the cluster name to form the entry key (e.g. "-new-tenant").
+	NameSuffix string `json:"nameSuffix"`
+	// AuthProvider holds the alternative OIDC configuration.
+	AuthProvider clientcmdapi.AuthProviderConfig `json:"authProvider,omitempty"`
 }
 
 // ClusterKubeconfigOverrides allows per-cluster overrides of the generated kubeconfig by name-matching

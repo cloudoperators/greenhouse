@@ -19,6 +19,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
@@ -3633,7 +3634,7 @@ func evaluateRefExpression(expression string, obj client.Object) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	return evaluateRef(program, obj)
+	return evaluateRef(program, obj, nil)
 }
 
 var _ = Describe("evaluateRef", func() {
@@ -3712,7 +3713,7 @@ var _ = Describe("evaluateRef", func() {
 		program, err := compileRefExpression(`${status.exposedServices.map(url, url).sort()}`)
 		Expect(err).ToNot(HaveOccurred())
 		for range 20 {
-			Expect(evaluateRef(program, plugin)).To(Equal(sorted))
+			Expect(evaluateRef(program, plugin, nil)).To(Equal(sorted))
 		}
 	})
 
@@ -3757,6 +3758,68 @@ var _ = Describe("evaluateRef", func() {
 			`spec.clusterOptionOverrides.exists(o, o.overrides.exists(v, has(v.valueFrom)))`, preset)
 		Expect(err).ToNot(HaveOccurred())
 		Expect(hasValueFrom).To(BeFalse(), "an override hides where its value comes from too")
+	})
+})
+
+var _ = Describe("resolveReferencesForPreset", func() {
+	It("gives the expression the global values of the consumer's cluster", func() {
+		cluster := &greenhousev1alpha1.Cluster{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "obs-eu-de-1",
+				Namespace: test.TestNamespace,
+				Labels:    map[string]string{"metadata.greenhouse.sap/region": "eu-de-1"},
+			},
+		}
+		thanos := func(clusterName string) *greenhousev1alpha1.Plugin {
+			return &greenhousev1alpha1.Plugin{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:      "thanos-" + clusterName,
+					Namespace: test.TestNamespace,
+					Labels:    map[string]string{"app": "thanos"},
+				},
+				Spec: greenhousev1alpha1.PluginSpec{
+					ClusterName: clusterName,
+					OptionValues: []greenhousev1alpha1.PluginOptionValue{
+						{Name: "endpoint", Value: test.MustReturnJSONFor("thanos." + clusterName + ".example.com:443")},
+					},
+				},
+			}
+		}
+		reconciler := &PluginPresetReconciler{
+			Client: fake.NewClientBuilder().
+				WithScheme(test.GreenhouseV1Alpha1Scheme()).
+				WithObjects(cluster, thanos("obs-eu-de-1"), thanos("obs-eu-de-2"), thanos("compute-eu-de-1")).
+				Build(),
+			IntegrationEnabled: true,
+		}
+		preset := &greenhousev1alpha1.PluginPreset{
+			ObjectMeta: metav1.ObjectMeta{Name: "thanos-regional", Namespace: test.TestNamespace},
+			Spec: greenhousev1alpha1.PluginPresetSpec{
+				Plugin: greenhousev1alpha1.PluginPresetPluginSpec{
+					OptionValues: []greenhousev1alpha1.PluginPresetPluginOptionValue{
+						{
+							Name: "thanos.query.stores",
+							ValueFrom: &greenhousev1alpha1.PluginPresetPluginValueFromSource{
+								Ref: &greenhousev1alpha1.ExternalValueSource{
+									Kind:     greenhousev1alpha1.PluginKind,
+									Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "thanos"}},
+									Expression: `spec.clusterName.endsWith(global.greenhouse.metadata.region) ? ` +
+										`[spec.optionValues.filter(v, v.name == "endpoint")[0].value] : []`,
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+
+		result, err := reconciler.resolvePluginOptionValuesForPreset(test.Ctx, preset, cluster)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(result).To(HaveLen(1))
+		Expect(result[0].Value).To(Equal(test.MustReturnJSONFor([]string{
+			"thanos.compute-eu-de-1.example.com:443",
+			"thanos.obs-eu-de-1.example.com:443",
+		})))
 	})
 })
 

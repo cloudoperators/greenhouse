@@ -55,7 +55,7 @@ func (r *PluginPresetReconciler) resolvePluginOptionValuesForPreset(
 
 	if r.IntegrationEnabled {
 		var err error
-		resolvedValues, err = r.resolveReferencesForPreset(ctx, cluster, preset.Namespace, preset.Spec.Plugin.OptionValues, resolvedValues)
+		resolvedValues, err = r.resolveReferencesForPreset(ctx, preset, cluster, resolvedValues)
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve references: %w", err)
 		}
@@ -88,26 +88,9 @@ func (r *PluginPresetReconciler) resolveExpressionsForPreset(
 		return util.ConvertToPluginOptionValues(preset.Spec.Plugin.OptionValues), nil
 	}
 
-	tempPlugin := greenhousev1alpha1.Plugin{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      preset.Name,
-			Namespace: preset.Namespace,
-			Labels:    preset.Labels,
-		},
-		Spec: greenhousev1alpha1.PluginSpec{
-			ClusterName: cluster.Name,
-		},
-	}
-
-	greenhouseValuesList, err := helm.GetGreenhouseValues(ctx, r.Client, tempPlugin)
+	templateData, err := r.templateDataForPreset(ctx, preset, cluster)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get greenhouse values: %w", err)
-	}
-
-	templateData, err := helm.BuildTemplateData(greenhouseValuesList)
-
-	if err != nil {
-		return nil, fmt.Errorf("failed to build template data: %w", err)
+		return nil, err
 	}
 
 	result := make([]greenhousev1alpha1.PluginOptionValue, 0, len(preset.Spec.Plugin.OptionValues))
@@ -138,17 +121,46 @@ func (r *PluginPresetReconciler) resolveExpressionsForPreset(
 	return result, nil
 }
 
+func (r *PluginPresetReconciler) templateDataForPreset(
+	ctx context.Context,
+	preset *greenhousev1alpha1.PluginPreset,
+	cluster *greenhousev1alpha1.Cluster,
+) (map[string]any, error) {
+
+	tempPlugin := greenhousev1alpha1.Plugin{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      preset.Name,
+			Namespace: preset.Namespace,
+			Labels:    preset.Labels,
+		},
+		Spec: greenhousev1alpha1.PluginSpec{
+			ClusterName: cluster.Name,
+		},
+	}
+
+	greenhouseValuesList, err := helm.GetGreenhouseValues(ctx, r.Client, tempPlugin)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get greenhouse values: %w", err)
+	}
+
+	templateData, err := helm.BuildTemplateData(greenhouseValuesList)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build template data: %w", err)
+	}
+	return templateData, nil
+}
+
 // resolveReferencesForPreset resolves all valueFrom.ref fields in option values.
 // It reads refs from the original preset values (PluginPresetPluginOptionValue)
 // and outputs resolved PluginOptionValues.
 func (r *PluginPresetReconciler) resolveReferencesForPreset(
 	ctx context.Context,
+	preset *greenhousev1alpha1.PluginPreset,
 	cluster *greenhousev1alpha1.Cluster,
-	namespace string,
-	presetOptionValues []greenhousev1alpha1.PluginPresetPluginOptionValue,
 	resolvedValues []greenhousev1alpha1.PluginOptionValue,
 ) ([]greenhousev1alpha1.PluginOptionValue, error) {
 
+	presetOptionValues := preset.Spec.Plugin.OptionValues
 	hasRefs := false
 	for _, ov := range presetOptionValues {
 		if ov.ValueFrom != nil && ov.ValueFrom.Ref != nil {
@@ -158,6 +170,11 @@ func (r *PluginPresetReconciler) resolveReferencesForPreset(
 	}
 	if !hasRefs {
 		return resolvedValues, nil
+	}
+
+	templateData, err := r.templateDataForPreset(ctx, preset, cluster)
+	if err != nil {
+		return nil, err
 	}
 
 	log := ctrl.LoggerFrom(ctx)
@@ -183,7 +200,7 @@ func (r *PluginPresetReconciler) resolveReferencesForPreset(
 			"refKind", presetOV.ValueFrom.Ref.Kind,
 			"refName", presetOV.ValueFrom.Ref.Name)
 
-		resolvedValue, err := r.resolveRef(ctx, presetOV.ValueFrom.Ref, cluster, namespace)
+		resolvedValue, err := r.resolveRef(ctx, presetOV.ValueFrom.Ref, cluster, preset.Namespace, templateData["global"])
 		if err != nil {
 			return nil, fmt.Errorf("failed to resolve reference for %s: %w", presetOV.Name, err)
 		}
@@ -212,6 +229,7 @@ func (r *PluginPresetReconciler) resolveRef(
 	ref *greenhousev1alpha1.ExternalValueSource,
 	cluster *greenhousev1alpha1.Cluster,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	refKind := ref.Kind
@@ -221,9 +239,9 @@ func (r *PluginPresetReconciler) resolveRef(
 
 	switch refKind {
 	case greenhousev1alpha1.PluginPresetKind:
-		return r.resolvePluginPresetRef(ctx, ref, cluster, namespace)
+		return r.resolvePluginPresetRef(ctx, ref, cluster, namespace, global)
 	case greenhousev1alpha1.PluginKind:
-		return r.resolvePluginRef(ctx, ref, namespace)
+		return r.resolvePluginRef(ctx, ref, namespace, global)
 	default:
 		return nil, fmt.Errorf("unsupported reference kind: %s", refKind)
 	}
@@ -234,13 +252,14 @@ func (r *PluginPresetReconciler) resolvePluginRef(
 	ctx context.Context,
 	ref *greenhousev1alpha1.ExternalValueSource,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	switch {
 	case ref.Name != "":
-		return r.resolvePluginRefByName(ctx, ref, namespace)
+		return r.resolvePluginRefByName(ctx, ref, namespace, global)
 	case ref.Selector != nil:
-		return r.resolvePluginRefBySelector(ctx, ref, namespace)
+		return r.resolvePluginRefBySelector(ctx, ref, namespace, global)
 	default:
 		return nil, errors.New("either name or selector must be set in valueFrom.ref for Plugin")
 	}
@@ -250,6 +269,7 @@ func (r *PluginPresetReconciler) resolvePluginRefByName(
 	ctx context.Context,
 	ref *greenhousev1alpha1.ExternalValueSource,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	log := ctrl.LoggerFrom(ctx)
@@ -267,13 +287,14 @@ func (r *PluginPresetReconciler) resolvePluginRefByName(
 	if err != nil {
 		return nil, err
 	}
-	return evaluateRef(program, plugin)
+	return evaluateRef(program, plugin, global)
 }
 
 func (r *PluginPresetReconciler) resolvePluginRefBySelector(
 	ctx context.Context,
 	ref *greenhousev1alpha1.ExternalValueSource,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	log := ctrl.LoggerFrom(ctx)
@@ -311,7 +332,7 @@ func (r *PluginPresetReconciler) resolvePluginRefBySelector(
 
 	results := make([]any, 0, len(pluginList.Items))
 	for i := range pluginList.Items {
-		value, err := evaluateRef(program, &pluginList.Items[i])
+		value, err := evaluateRef(program, &pluginList.Items[i], global)
 		if err != nil {
 			return nil, err
 		}
@@ -326,13 +347,14 @@ func (r *PluginPresetReconciler) resolvePluginPresetRef(
 	ref *greenhousev1alpha1.ExternalValueSource,
 	cluster *greenhousev1alpha1.Cluster,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	switch {
 	case ref.Name != "":
-		return r.resolvePluginPresetRefByName(ctx, ref, cluster, namespace)
+		return r.resolvePluginPresetRefByName(ctx, ref, cluster, namespace, global)
 	case ref.Selector != nil:
-		return r.resolvePluginPresetRefBySelector(ctx, ref, cluster, namespace)
+		return r.resolvePluginPresetRefBySelector(ctx, ref, cluster, namespace, global)
 	default:
 		return nil, errors.New("either name or selector must be set in valueFrom.ref for PluginPreset")
 	}
@@ -344,6 +366,7 @@ func (r *PluginPresetReconciler) resolvePluginPresetRefByName(
 	ref *greenhousev1alpha1.ExternalValueSource,
 	cluster *greenhousev1alpha1.Cluster,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	log := ctrl.LoggerFrom(ctx)
@@ -366,7 +389,7 @@ func (r *PluginPresetReconciler) resolvePluginPresetRefByName(
 	if err != nil {
 		return nil, err
 	}
-	return evaluateRef(program, resolvedPreset)
+	return evaluateRef(program, resolvedPreset, global)
 }
 
 // resolvePluginPresetRefBySelector resolves references to multiple PluginPresets by label selector.
@@ -375,6 +398,7 @@ func (r *PluginPresetReconciler) resolvePluginPresetRefBySelector(
 	ref *greenhousev1alpha1.ExternalValueSource,
 	cluster *greenhousev1alpha1.Cluster,
 	namespace string,
+	global any,
 ) (any, error) {
 
 	log := ctrl.LoggerFrom(ctx)
@@ -417,7 +441,7 @@ func (r *PluginPresetReconciler) resolvePluginPresetRefBySelector(
 			return nil, err
 		}
 
-		value, err := evaluateRef(program, resolvedPreset)
+		value, err := evaluateRef(program, resolvedPreset, global)
 		if err != nil {
 			return nil, err
 		}
@@ -451,7 +475,7 @@ func (r *PluginPresetReconciler) resolveReferencedPresetValues(
 }
 
 // evaluateRef runs a compiled reference expression against one object, minus the spec copies in metadata.
-func evaluateRef(program celgo.Program, obj client.Object) (any, error) {
+func evaluateRef(program celgo.Program, obj client.Object, global any) (any, error) {
 	object, err := cel.StructToMap(obj)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build a CEL object for %s: %w", obj.GetName(), err)
@@ -469,6 +493,7 @@ func evaluateRef(program celgo.Program, obj client.Object) (any, error) {
 		"spec":     object["spec"],
 		"metadata": object["metadata"],
 		"status":   object["status"],
+		"global":   global,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to evaluate the reference expression against %s: %w",
@@ -578,6 +603,7 @@ var refCELEnv = sync.OnceValues(func() (*celgo.Env, error) {
 		celgo.Variable("spec", celgo.DynType),
 		celgo.Variable("metadata", celgo.DynType),
 		celgo.Variable("status", celgo.DynType),
+		celgo.Variable("global", celgo.DynType),
 		ext.Lists(),
 	)
 })
