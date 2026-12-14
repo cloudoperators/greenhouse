@@ -59,7 +59,7 @@ Greenhouse sets the following conditions on the Cluster to reflect its health. E
 
 ### `Ready`
 
-The overall health of the cluster. `True` when all other conditions are met.
+The overall health of the cluster from Greenhouse's perspective. `True` when Greenhouse can connect (`KubeConfigValid`), has required permissions (`PermissionsVerified`), and has deployed its managed resources (`ManagedResourcesDeployed`, if applicable). Node health and payload schedulability are tracked separately and do not affect this condition.
 
 ### `KubeConfigValid`
 
@@ -79,7 +79,7 @@ Indicates whether the ServiceAccount Greenhouse uses on the remote cluster has t
 
 ### `ManagedResourcesDeployed`
 
-Indicates whether Greenhouse has successfully deployed its own resources onto the remote cluster (such as the namespace and ServiceAccount).
+Indicates whether Greenhouse has successfully deployed its own resources onto the remote cluster (such as the namespace and ServiceAccount). This condition does not exist for OIDC-connected clusters, which do not require managed resources.
 
 ## Working with Clusters
 
@@ -110,25 +110,23 @@ By default, when a Cluster is deleted, Greenhouse uninstalls all Helm releases a
 - `Delete` (default) — Greenhouse uninstalls all Helm releases and cleans up RBAC resources on the remote cluster before removing the Cluster resource.
 - `Retain` — Greenhouse leaves all Helm releases and RBAC resources on the remote cluster as-is. Useful when the remote cluster will continue running independently after being removed from Greenhouse.
 
-> **Note:** If the remote cluster is unreachable and the policy is `Delete`, the Cluster will be stuck in a deleting state until the connection is restored or the annotation is changed to `Retain`.
+> **Note:** If the remote cluster is unreachable during deletion, the Cluster resource is removed immediately without any cleanup on the remote. Helm releases and RBAC resources remain on the remote cluster.
 
 The Cluster-level annotation also affects individual Plugins. When set to `Retain` on the Cluster, it is propagated to all Plugins regardless of their own annotation. When set to `Delete`, each Plugin respects its own `greenhouse.sap/plugin-deletion` annotation — so a Plugin annotated with `Retain` will keep its Helm release even when the Cluster is deleted.
 
 ### Enabling workload identity for a Cluster
 
-Greenhouse supports workload identity authentication for Clusters running on cloud providers. When enabled, Greenhouse authenticates to the remote cluster using the cloud provider identity of the pod running the Greenhouse operator, with no token storage or rotation needed.
+Greenhouse supports workload identity authentication. When enabled, Greenhouse authenticates to the remote cluster using short-lived OIDC tokens generated automatically based on the pod's identity, with no stored credentials.
 
-To enable workload identity for a Cluster, annotate it with `greenhouse.sap/workload-identity=true`. The workload identity feature flag must also be enabled in the Greenhouse operator configuration.
-
-> **Note:** Workload identity requires both clusters to be on a cloud provider that supports it. It is not available for on-premise or bare metal clusters.
+Greenhouse automatically enables workload identity for OIDC-connected Clusters when the workload identity feature flag is enabled in the operator configuration.
 
 ## Monitoring & Alerts
 
 Greenhouse ships built-in Prometheus alerts for Clusters. When an alert fires, the team owning the affected cluster is paged. Each alert has a corresponding playbook with diagnosis and fix steps.
 
-- [ClusterNotReady](./../../../operations/playbooks/cluster/cluster-not-ready) — fires when a cluster has not been ready for more than 15 minutes
-- [ClusterTokenExpiry](./../../../operations/playbooks/cluster/cluster-token-expiry) — fires when the access token Greenhouse uses to connect to the cluster is about to expire. This alert only fires for clusters onboarded with a kubeconfig. Clusters using OIDC authentication do not use a bearer token and will never trigger this alert.
-- [ClusterKubernetesVersionOutOfMaintenance](./../../../operations/playbooks/cluster/cluster-kubernetes-version-out-of-maintenance) — fires when the cluster is running a Kubernetes version that is no longer supported
+- [ClusterNotReady](./../../../operations/playbooks/cluster/cluster-not-ready) — fires when a cluster has not been ready for more than 15 minutes.
+- [ClusterTokenExpiry](./../../../operations/playbooks/cluster/cluster-token-expiry) — fires when the access token Greenhouse uses to connect to the cluster is about to expire. Clusters using workload identity authentication do not trigger this alert because they mint tokens on-demand instead of storing them.
+- [ClusterKubernetesVersionOutOfMaintenance](./../../../operations/playbooks/cluster/cluster-kubernetes-version-out-of-maintenance) — fires when the cluster is running a Kubernetes version that is no longer supported.
 
 ## Next Steps
 
