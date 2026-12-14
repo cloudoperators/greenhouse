@@ -20,8 +20,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	kyaml "k8s.io/apimachinery/pkg/util/yaml"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
-	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 	syaml "sigs.k8s.io/yaml"
 )
 
@@ -32,20 +33,22 @@ const (
 )
 
 func Log(args ...any) {
-	args[0] = "===== 🤖 " + args[0].(string)
-	klog.InfoDepth(1, args...)
+	msg := fmt.Sprint(args...)
+	ctrl.Log.Info("===== 🤖 " + msg)
 }
 
 func Logf(format string, args ...any) {
-	klog.InfofDepth(1, "===== 🤖 "+format, args...)
+	msg := fmt.Sprintf(format, args...)
+	ctrl.Log.Info("===== 🤖 " + msg)
 }
 
 func LogErr(format string, args ...any) {
-	klog.InfofDepth(1, "===== 😵 "+format, args...)
+	msg := fmt.Sprintf(format, args...)
+	ctrl.Log.Info("===== 😵 " + msg)
 }
 
 func NewKLog(ctx context.Context) logr.Logger {
-	return klog.FromContext(ctx)
+	return log.FromContext(ctx)
 }
 
 func StringP(s string) *string {
