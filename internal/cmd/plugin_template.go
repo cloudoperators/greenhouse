@@ -30,10 +30,24 @@ const (
 )
 
 func init() {
-	pluginCmd.AddCommand(newPluginTemplatePresetCmd())
+	pluginCmd.AddCommand(newPluginTemplateCmd())
 }
 
-type PluginTemplatePresetOptions struct {
+// newPluginTemplateCmd creates the parent template command with local and remote subcommands
+func newPluginTemplateCmd() *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   "template",
+		Short: "Template a Plugin's Helm Chart",
+		Long:  "Template the Helm Chart for a Plugin created from a PluginPreset, either from local files or from a remote cluster",
+	}
+
+	cmd.AddCommand(newPluginTemplateLocalCmd())
+	cmd.AddCommand(newPluginTemplateRemoteCmd())
+
+	return cmd
+}
+
+type PluginTemplateLocalOptions struct {
 	pluginPresetPath     string
 	pluginDefinitionPath string
 	clusterName          string
@@ -43,16 +57,16 @@ type PluginTemplatePresetOptions struct {
 	values           []greenhousev1alpha1.PluginOptionValue
 }
 
-func newPluginTemplatePresetCmd() *cobra.Command {
-	o := &PluginTemplatePresetOptions{}
+func newPluginTemplateLocalCmd() *cobra.Command {
+	o := &PluginTemplateLocalOptions{}
 
 	cmd := &cobra.Command{
-		Use:   "template",
-		Short: "Template the Helm Chart for a Plugin created from a given PluginPreset",
-		Long: `The command performs a helm template on the Helm Chart referenced by the PluginPreset.
+		Use:   "local",
+		Short: "Template the Helm Chart for a Plugin from local files",
+		Long: `The command performs a helm template on the Helm Chart referenced by the PluginPreset using local YAML files.
 		PluginPreset and (Cluster-)PluginDefinition needs to match. Values are defaulted from (Cluster-)PluginDefinition,
 		PluginPreset and optionally from ClusterOptionOverrides. References to Secrets and .global.greenhouse
-		values are defaulted to their value name. 
+		values are defaulted to their value name.
 		e.g. .global.greenhouse.baseDomain: ".global.greenhouse.baseDomain"`,
 		PreRunE: func(cmd *cobra.Command, args []string) error {
 			helm := gexe.ProgAvail("helm")
@@ -93,7 +107,20 @@ func newPluginTemplatePresetCmd() *cobra.Command {
 	return cmd
 }
 
-func (o *PluginTemplatePresetOptions) validate() error {
+func newPluginTemplateRemoteCmd() *cobra.Command {
+	// TODO: Implement remote template command
+	cmd := &cobra.Command{
+		Use:   "remote",
+		Short: "Template the Helm Chart for a Plugin from a remote cluster",
+		Long:  "Fetch PluginPreset, Organization, and Cluster from a remote cluster and template the Helm Chart",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return errors.New("remote template command not yet implemented")
+		},
+	}
+	return cmd
+}
+
+func (o *PluginTemplateLocalOptions) validate() error {
 	if _, err := os.Stat(o.pluginPresetPath); os.IsNotExist(err) {
 		return fmt.Errorf("PluginPreset file does not exist: %s", o.pluginPresetPath)
 	}
@@ -105,7 +132,7 @@ func (o *PluginTemplatePresetOptions) validate() error {
 	return nil
 }
 
-func (o *PluginTemplatePresetOptions) complete() error {
+func (o *PluginTemplateLocalOptions) complete() error {
 	var err error
 	o.pluginDefinition, err = loadFromFile[greenhousev1alpha1.ClusterPluginDefinition](o.pluginDefinitionPath)
 	if err != nil {
@@ -128,7 +155,7 @@ func (o *PluginTemplatePresetOptions) complete() error {
 	return nil
 }
 
-func (o *PluginTemplatePresetOptions) run() error {
+func (o *PluginTemplateLocalOptions) run() error {
 	helmValues, err := helminternal.ConvertFlatValuesToHelmValues(o.values)
 	if err != nil {
 		return err
@@ -155,7 +182,7 @@ func (o *PluginTemplatePresetOptions) run() error {
 	return o.runHelmTemplate(f.Name())
 }
 
-func (o *PluginTemplatePresetOptions) validateCompatibility() error {
+func (o *PluginTemplateLocalOptions) validateCompatibility() error {
 	if o.pluginPreset.Kind != "PluginPreset" {
 		return fmt.Errorf("expected PluginPreset kind, got %q in file %s", o.pluginPreset.Kind, o.pluginPresetPath)
 	}
@@ -177,7 +204,7 @@ func (o *PluginTemplatePresetOptions) validateCompatibility() error {
 	return nil
 }
 
-func (o *PluginTemplatePresetOptions) prepareValues() error {
+func (o *PluginTemplateLocalOptions) prepareValues() error {
 	// Get greenhouse values.
 	greenhouseValues, err := o.getGreenhouseValuesForTemplate()
 	if err != nil {
@@ -206,7 +233,7 @@ func (o *PluginTemplatePresetOptions) prepareValues() error {
 	return nil
 }
 
-func (o *PluginTemplatePresetOptions) runHelmTemplate(valuesFile string) error {
+func (o *PluginTemplateLocalOptions) runHelmTemplate(valuesFile string) error {
 	chartRef := o.pluginDefinition.Spec.HelmChart
 
 	var args []string
@@ -241,7 +268,7 @@ func (o *PluginTemplatePresetOptions) runHelmTemplate(valuesFile string) error {
 	return nil
 }
 
-func (o *PluginTemplatePresetOptions) getGreenhouseValuesForTemplate() ([]greenhousev1alpha1.PluginOptionValue, error) {
+func (o *PluginTemplateLocalOptions) getGreenhouseValuesForTemplate() ([]greenhousev1alpha1.PluginOptionValue, error) {
 	literalPaths := []string{
 		"global.greenhouse.baseDomain",
 		"global.greenhouse.ownedBy",
@@ -285,7 +312,7 @@ func createPluginOptionValue(name, value string) (*greenhousev1alpha1.PluginOpti
 	return &greenhousev1alpha1.PluginOptionValue{Name: name, Value: &apiextensionsv1.JSON{Raw: raw}}, nil
 }
 
-func (o *PluginTemplatePresetOptions) getClusterSpecificOverrides() []greenhousev1alpha1.PluginOptionValue {
+func (o *PluginTemplateLocalOptions) getClusterSpecificOverrides() []greenhousev1alpha1.PluginOptionValue {
 	for _, override := range o.pluginPreset.Spec.ClusterOptionOverrides {
 		if override.ClusterName == o.clusterName {
 			return util.ConvertToPluginOptionValues(override.Overrides)
@@ -294,7 +321,7 @@ func (o *PluginTemplatePresetOptions) getClusterSpecificOverrides() []greenhouse
 	return []greenhousev1alpha1.PluginOptionValue{}
 }
 
-func (o *PluginTemplatePresetOptions) processSecretsToLiterals(values []greenhousev1alpha1.PluginOptionValue) ([]greenhousev1alpha1.PluginOptionValue, error) {
+func (o *PluginTemplateLocalOptions) processSecretsToLiterals(values []greenhousev1alpha1.PluginOptionValue) ([]greenhousev1alpha1.PluginOptionValue, error) {
 	for i := range values {
 		if values[i].ValueFrom != nil && values[i].ValueFrom.Secret != nil {
 			literal := fmt.Sprintf("%s/%s", values[i].ValueFrom.Secret.Name, values[i].ValueFrom.Secret.Key)
