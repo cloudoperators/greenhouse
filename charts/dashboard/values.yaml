@@ -17,8 +17,7 @@ ingress:
   className: nginx
 
 dashboard:
-  assetServerURL: origin
-
   # The user for demonstration purposes.
   demoUser:
     token: demo
+  avatarBaseUrl: ""

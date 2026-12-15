@@ -16,8 +16,8 @@ data:
     {
       "authIssuerUrl": {{ include "dashboard.auth.hostname" $ | quote }},
       "authClientId": {{ default .Values.global.oidc.dashboardClientID "greenhouse" | quote }},
-      "currentHost": {{ required ".Values.dashboard.assetServerURL missing" .Values.dashboard.assetServerURL | quote }},
       "apiEndpoint": {{ include "dashboard.api.hostname" $  | quote }},
+      "avatarBaseUrl": {{ .Values.dashboard.avatarBaseUrl | quote }},
       "demoUserToken": {{ get $secretData "token" | b64dec | quote }}
     }
 
