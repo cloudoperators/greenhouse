@@ -269,12 +269,6 @@ var _ = Describe("prepareValues", func() {
 })
 
 var _ = Describe("processSecretsToLiterals", func() {
-	var opts *PluginTemplateLocalOptions
-
-	BeforeEach(func() {
-		opts = &PluginTemplateLocalOptions{}
-	})
-
 	Context("with secret references", func() {
 		It("should convert to literal format", func() {
 			input := []greenhousev1alpha1.PluginOptionValue{
@@ -289,9 +283,8 @@ var _ = Describe("processSecretsToLiterals", func() {
 				},
 			}
 
-			result, err := opts.processSecretsToLiterals(input)
+			result := processSecretsToLiterals(input)
 
-			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result[0].Name).To(Equal("password"))
 			Expect(string(result[0].Value.Raw)).To(Equal(`"my-secret/password"`))
