@@ -21,8 +21,8 @@ import (
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
-	helminternal "github.com/cloudoperators/greenhouse/internal/helm"
 	"github.com/cloudoperators/greenhouse/internal/clientutil"
+	helminternal "github.com/cloudoperators/greenhouse/internal/helm"
 	"github.com/cloudoperators/greenhouse/internal/util"
 
 	greenhousev1alpha1 "github.com/cloudoperators/greenhouse/api/v1alpha1"
@@ -119,13 +119,13 @@ type PluginTemplateRemoteOptions struct {
 	kubecontext      string
 	baseDomain       string
 
-	k8sClient              client.Client
-	pluginPreset           *greenhousev1alpha1.PluginPreset
-	pluginDefinitionSpec   greenhousev1alpha1.PluginDefinitionSpec
-	pluginDefinitionName   string
-	organization           *greenhousev1alpha1.Organization
-	cluster                *greenhousev1alpha1.Cluster
-	values                 []greenhousev1alpha1.PluginOptionValue
+	k8sClient            client.Client
+	pluginPreset         *greenhousev1alpha1.PluginPreset
+	pluginDefinitionSpec greenhousev1alpha1.PluginDefinitionSpec
+	pluginDefinitionName string
+	organization         *greenhousev1alpha1.Organization
+	cluster              *greenhousev1alpha1.Cluster
+	values               []greenhousev1alpha1.PluginOptionValue
 }
 
 func newPluginTemplateRemoteCmd() *cobra.Command {
@@ -472,7 +472,10 @@ func processSecretsToLiterals(values []greenhousev1alpha1.PluginOptionValue) []g
 	for i := range values {
 		if values[i].ValueFrom != nil && values[i].ValueFrom.Secret != nil {
 			literal := fmt.Sprintf("%s/%s", values[i].ValueFrom.Secret.Name, values[i].ValueFrom.Secret.Key)
-			raw, _ := json.Marshal(literal)
+			raw, err := json.Marshal(literal)
+			if err != nil {
+				continue
+			}
 			values[i].Value = &apiextensionsv1.JSON{Raw: raw}
 			values[i].ValueFrom = nil
 		}
