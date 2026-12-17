@@ -53,7 +53,7 @@ require (
 	github.com/oklog/run v1.2.0
 	github.com/onsi/ginkgo/v2 v2.34.0
 	github.com/onsi/gomega v1.45.0
-	github.com/open-policy-agent/cert-controller v0.16.1-0.20261214082751-6018c7a69a28
+	github.com/open-policy-agent/cert-controller v0.16.1-0.20261216081558-584cf76a647a
 	github.com/pkg/errors v0.9.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/spf13/cobra v1.10.2
