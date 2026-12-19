@@ -10,10 +10,28 @@ The Greenhouse dashboard provides an overview of all onboarded clusters. Through
 
 ## Cluster access
 
-During the [initial onboarding](./../../../user-guides/cluster/onboarding) of a cluster, Greenhouse will create a dedicated [ServiceAccount](https://kubernetes.io/docs/concepts/security/service-accounts/) inside the onboarded cluster. This ServiceAccount's token is rotated automatically by Greenhouse.
+Greenhouse supports three methods for connecting to remote clusters:
 
-## Cluster registry (coming soon)
+**Kubeconfig-based** — the user provides a kubeconfig in a Kubernetes Secret. Greenhouse uses it to create a [ServiceAccount](https://kubernetes.io/docs/concepts/security/service-accounts/) on the remote cluster and rotates its token automatically. See [Cluster Onboarding](./../../../user-guides/cluster/onboarding).
 
-Once a Cluster is onboarded to Greenhouse a ClusterKubeConfig is generated for the Cluster based on the OIDC configuration of the Organization. This enables members of an Organization to access the fleet of onboarded Clusters via the common Identity Provider. on the respective Clusters can be managed via [Greenhouse Team RBAC](./../../../user-guides/team/rbac).
+**OIDC-based** — the user provides only the remote cluster's CA certificate and API server URL. Greenhouse authenticates using a short-lived token issued by its own identity provider, with no long-lived credentials stored. Requires the Organization resource to have OIDC configured. This is the preferred method. See [Remote Cluster Connectivity with OIDC](./../../../user-guides/cluster/oidc_connectivity).
 
-In order to make it convenient to use these ClusterKubeConfigs and to easily switch between multiple context locally there will be a CLI provided by Greenhouse.
+**Workload identity** — Greenhouse authenticates using the cloud provider identity of the pod running the operator, with no token storage or rotation at all. Requires the Greenhouse central cluster and the remote cluster to both be on a supported cloud provider, and the workload identity feature flag to be enabled. See [Enabling workload identity for a Cluster](./../../../reference/components/cluster#enabling-workload-identity-for-a-cluster) for configuration details.
+
+## Cluster registry
+
+Once a Cluster is onboarded to Greenhouse, a `ClusterKubeconfig` resource is generated for it based on the OIDC configuration of the Organization resource. The `ClusterKubeconfig` contains an OIDC-configured kubeconfig that Organization members can use to access the remote cluster with `kubectl` or other local tools. Members must first authenticate through the Organization's identity provider before using the kubeconfig.
+
+What each member can do on the remote cluster is controlled separately by [Greenhouse Team RBAC](./../../../user-guides/team/rbac).
+
+The `greenhousectl` CLI is provided by Greenhouse to make it convenient to download `ClusterKubeconfig` resources and switch between multiple cluster contexts locally. Download the latest binary from the Greenhouse [releases](https://github.com/cloudoperators/greenhouse/releases).
+
+## Automatic cluster onboarding with shoot-grafter
+
+If your clusters are managed by [Gardener](https://gardener.cloud/), you can use [shoot-grafter](https://github.com/cloudoperators/shoot-grafter) to automatically onboard Gardener Shoots as Greenhouse Clusters, without manual bootstrapping.
+
+## Next Steps
+
+- [Cluster Reference](./../../../reference/components/cluster)
+- [Remote Cluster Connectivity with OIDC](./../../../user-guides/cluster/oidc_connectivity)
+- [Organization Reference](./../../../reference/components/organization)
