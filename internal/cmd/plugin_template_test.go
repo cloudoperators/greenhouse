@@ -13,11 +13,11 @@ import (
 )
 
 var _ = Describe("validateCompatibility", func() {
-	var opts *PluginTemplatePresetOptions
+	var opts *PluginTemplateLocalOptions
 
 	Context("with mismatched plugin definition names", func() {
 		BeforeEach(func() {
-			opts = &PluginTemplatePresetOptions{
+			opts = &PluginTemplateLocalOptions{
 				pluginDefinition: &greenhousev1alpha1.ClusterPluginDefinition{
 					TypeMeta:   metav1.TypeMeta{Kind: ClusterPluginDefinitionKind},
 					ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
@@ -45,7 +45,7 @@ var _ = Describe("validateCompatibility", func() {
 
 	Context("with missing helm chart reference", func() {
 		BeforeEach(func() {
-			opts = &PluginTemplatePresetOptions{
+			opts = &PluginTemplateLocalOptions{
 				pluginDefinition: &greenhousev1alpha1.ClusterPluginDefinition{
 					TypeMeta:   metav1.TypeMeta{Kind: ClusterPluginDefinitionKind},
 					ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
@@ -77,7 +77,7 @@ var _ = Describe("validateCompatibility", func() {
 
 	Context("with valid configuration", func() {
 		BeforeEach(func() {
-			opts = &PluginTemplatePresetOptions{
+			opts = &PluginTemplateLocalOptions{
 				pluginDefinition: &greenhousev1alpha1.ClusterPluginDefinition{
 					TypeMeta:   metav1.TypeMeta{Kind: ClusterPluginDefinitionKind},
 					ObjectMeta: metav1.ObjectMeta{Name: "nginx"},
@@ -112,13 +112,13 @@ var _ = Describe("validateCompatibility", func() {
 
 var _ = Describe("prepareValues", func() {
 	var (
-		opts         *PluginTemplatePresetOptions
+		opts         *PluginTemplateLocalOptions
 		pluginDef    *greenhousev1alpha1.ClusterPluginDefinition
 		pluginPreset *greenhousev1alpha1.PluginPreset
 	)
 
 	BeforeEach(func() {
-		opts = &PluginTemplatePresetOptions{
+		opts = &PluginTemplateLocalOptions{
 			clusterName: "test-cluster",
 		}
 
@@ -269,12 +269,6 @@ var _ = Describe("prepareValues", func() {
 })
 
 var _ = Describe("processSecretsToLiterals", func() {
-	var opts *PluginTemplatePresetOptions
-
-	BeforeEach(func() {
-		opts = &PluginTemplatePresetOptions{}
-	})
-
 	Context("with secret references", func() {
 		It("should convert to literal format", func() {
 			input := []greenhousev1alpha1.PluginOptionValue{
@@ -289,9 +283,8 @@ var _ = Describe("processSecretsToLiterals", func() {
 				},
 			}
 
-			result, err := opts.processSecretsToLiterals(input)
+			result := processSecretsToLiterals(input)
 
-			Expect(err).ToNot(HaveOccurred())
 			Expect(result).To(HaveLen(1))
 			Expect(result[0].Name).To(Equal("password"))
 			Expect(string(result[0].Value.Raw)).To(Equal(`"my-secret/password"`))
