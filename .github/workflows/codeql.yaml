@@ -21,7 +21,7 @@ jobs:
       security-events: write
       actions: read
       contents: read
-    uses: cloudoperators/common/.github/workflows/shared-codeql.yaml@0a305d3a6c80d1689e04e5af7b6b10015e492404 # main
+    uses: cloudoperators/common/.github/workflows/shared-codeql.yaml@main
     with:
       runs-on: "['ubuntu-latest']"
       language: "['go']"
